@@ -1929,7 +1929,8 @@ def _editor_history(root: Path, original: Path, ids: list[str], body: str) -> Pa
 
 def test_editor_history_label(tmp_path: Path):
     d = _editor_history(tmp_path, sv.HOME / "proj/.env", ["1pIH"], "x\n")
-    assert sv.display_path(str(d / "1pIH")) == "VS Code history of ~/proj/.env (1pIH)"
+    home_env = sv._home_rel(str(sv.HOME / "proj/.env"))
+    assert sv.display_path(str(d / "1pIH")) == f"VS Code history of {home_env} (1pIH)"
     f = finding(str(d / "1pIH"), FAKE_STRIPE)
     assert f.suggested == "remove", "a snapshot is a whole old copy, so it goes"
 
@@ -1966,7 +1967,8 @@ def test_editor_history_bundle_spans_versions(tmp_path: Path):
     d = _editor_history(tmp_path, sv.HOME / "proj/.env", ["1pIH", "33dR"], "x\n")
     g = sv.group_findings([finding(str(d / "1pIH"), FAKE_STRIPE),
                            finding(str(d / "33dR"), FAKE_STRIPE)])[0].public()
-    assert g["bundle_display"] == "VS Code history of ~/proj/.env" and g["editor_history"]
+    home_env = sv._home_rel(str(sv.HOME / "proj/.env"))
+    assert g["bundle_display"] == f"VS Code history of {home_env}" and g["editor_history"]
 
 
 def _git(repo: Path, *args: str) -> None:
