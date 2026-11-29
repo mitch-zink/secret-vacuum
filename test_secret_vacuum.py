@@ -326,7 +326,7 @@ def test_a_clean_scan_returns_nothing_whatever_gitleaks_prints(tmp_path: Path):
 
     sv.subprocess.run = silent_success
     try:
-        assert sv.scan_root(tmp_path) == [], "empty stdout with exit 0 is a clean scan"
+        assert sv.scan_root(tmp_path) == ([], [], 0), "empty stdout with exit 0 is a clean scan"
     finally:
         sv.subprocess.run = real_run
 
@@ -1765,6 +1765,83 @@ def test_typed_secrets_in_session_logs_are_kept():
 
 # --------------------------------------------------------------- runner
 
+
+
+# ------------------------------------------------------------------ rollout-ready (ENG-1539)
+
+FAKE_PAT = "ghp_" + "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0FeDcBa"  # gitleaks:allow
+
+
+def _big_file(path: Path, lines: int, tail: str) -> int:
+    """`lines` filler lines then `tail` on its own line; returns tail's line number."""
+    with open(path, "w") as fh:
+        fh.write(("x" * 100 + "\n") * lines)
+        fh.write(tail + "\n")
+    return lines + 1
+
+
+def test_large_file_is_scanned_in_chunks(tmp_path: Path):
+    """gitleaks skips a file over 10 MB without a word at --log-level error. The
+    chunked rescan must find a secret on the last line, at the right line."""
+    sandbox(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    line = _big_file(root / "big.log", 110_000, f"token = {FAKE_PAT}")
+    stats: dict = {}
+    failures: list[str] = []
+    found = sv.scan([str(root)], failures=failures, stats=stats)
+    hit = [f for f in found if f.secret == FAKE_PAT]
+    assert hit, "a secret in an 11 MB file is found"
+    assert hit[0].start_line == line and hit[0].path == str(root / "big.log")
+    assert stats["large_files"] == 1 and not failures
+
+
+def test_large_file_secret_across_chunk_boundary(tmp_path: Path):
+    sandbox(tmp_path)
+    p = tmp_path / "f.txt"
+    with open(p, "w") as fh:
+        fh.write(("y" * 50 + "\n") * 30)
+        fh.write(f"token = {FAKE_PAT}\n")
+        fh.write(("y" * 50 + "\n") * 30)
+    real = sv.CHUNK
+    sv.CHUNK = 1500  # the token line straddles the first chunk's end
+    try:
+        hits, note = sv.scan_large(p)
+    finally:
+        sv.CHUNK = real
+    assert not note
+    assert [h["StartLine"] for h in hits if h["Secret"] == FAKE_PAT] == [31]
+
+
+def test_file_over_max_large_is_a_failure(tmp_path: Path):
+    sandbox(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "ok.env").write_text(f"aws_access_key_id = {FAKE_AWS_ID}\n")
+    _big_file(root / "huge.log", 110_000, f"token = {FAKE_PAT}")
+    real = sv.MAX_LARGE
+    sv.MAX_LARGE = 1 << 20
+    try:
+        failures: list[str] = []
+        found = sv.scan([str(root)], failures=failures)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = sv.main(["scan", "--json", "--root", str(root)])
+    finally:
+        sv.MAX_LARGE = real
+    assert any("huge.log" in f and "not scanned" in f for f in failures)
+    assert found, "the readable file's findings survive"
+    assert code == 1, "a file that could not be scanned is not a clean exit"
+
+
+def test_too_large_regex_matches_real_gitleaks_output(tmp_path: Path):
+    _big_file(tmp_path / "big.log", 110_000, "nothing")
+    r = subprocess.run([sv._binary("gitleaks"), "dir", str(tmp_path), "--no-banner",
+                        "--log-level", "warn", "--no-color", "--exit-code", "0",
+                        "--max-target-megabytes", "10",
+                        "--report-format", "json", "--report-path", "-"],
+                       capture_output=True, text=True)
+    paths = [m.group(1).strip() for ln in r.stderr.splitlines() if (m := sv.TOO_LARGE.search(ln))]
+    assert paths == [str(tmp_path / "big.log")], r.stderr[-400:]
 
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

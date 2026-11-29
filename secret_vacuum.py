@@ -559,12 +559,68 @@ def gitleaks_version() -> str:
 REPORT_KEYS = ("Fingerprint", "File", "RuleID", "Description", "StartLine", "EndLine", "Secret")
 
 
-def scan_root(root: Path) -> list[dict]:
-    """Report goes to stdout, so no file holding secrets is ever created."""
+# gitleaks skips files over --max-target-megabytes and says so only at warn level.
+TOO_LARGE = re.compile(r"skipping file: too large.*?\bpath=(.+)$")
+CHUNK, MAX_LARGE = 8 << 20, 512 << 20
+
+
+def _report(out: str | bytes, what: object) -> list[dict]:
+    """Parse a gitleaks JSON report. Unreadable output or a missing field is a
+    scan failure, never an empty result."""
+    if not out.strip():
+        return []  # completed, found nothing
+    try:
+        hits = json.loads(out)
+        missing = {k for h in hits for k in REPORT_KEYS if k not in h}
+    except (ValueError, TypeError, AttributeError) as e:
+        raise RuntimeError(f"gitleaks returned unreadable output for {what}: {e}") from None
+    if missing:
+        # A schema change in some future gitleaks reads as a scan failure like
+        # any other rather than as a KeyError half way through.
+        raise RuntimeError(f"gitleaks report for {what} is missing " + ", ".join(sorted(missing)))
+    return hits
+
+
+def scan_large(path: Path) -> tuple[list[dict], str]:
+    """gitleaks skips a file over --max-target-megabytes. Feed it through
+    `gitleaks stdin` in line-aligned chunks and put the path and line numbers
+    back. A file too big even for that is named, never counted as clean."""
+    try:
+        size = path.stat().st_size
+    except OSError as e:
+        return [], f"{display_path(str(path))}: could not read ({e.strerror or e})"
+    if size > MAX_LARGE:
+        return [], f"{display_path(str(path))}: {size >> 20} MB, over the {MAX_LARGE >> 20} MB limit, not scanned"
+    skip, out, offset = ignored_fingerprints(), [], 0
+    with open(path, "rb") as fh:
+        while chunk := fh.read(CHUNK):
+            chunk += fh.readline()  # end on a line boundary
+            r = subprocess.run([_binary("gitleaks"), "stdin", "--report-format", "json",
+                                "--report-path", "-", "--no-banner", "--log-level", "error",
+                                "--exit-code", "0", "--config", str(CONFIG_FILE)],
+                               input=chunk, capture_output=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"gitleaks stdin failed on {path}: "
+                                   f"{r.stderr.decode(errors='replace').strip()[:400]}")
+            for h in _report(r.stdout, path):
+                h["File"] = str(path)
+                h["StartLine"] += offset
+                h["EndLine"] += offset
+                h["Fingerprint"] = f"{path}:{h['RuleID']}:{h['StartLine']}"
+                if h["Fingerprint"] not in skip:
+                    out.append(h)
+            offset += chunk.count(b"\n")
+    return out, ""
+
+
+def scan_root(root: Path) -> tuple[list[dict], list[str], int]:
+    """Report goes to stdout, so no file holding secrets is ever created.
+    Returns the hits, notes on files that could not be scanned, and how many
+    oversized files were scanned in chunks."""
     cmd = [
         _binary("gitleaks"), "dir", str(root),
         "--report-format", "json", "--report-path", "-",
-        "--no-banner", "--log-level", "error", "--exit-code", "0",
+        "--no-banner", "--log-level", "warn", "--no-color", "--exit-code", "0",
         "--max-target-megabytes", "10",
         # Explicit config, so a scanned repo's own .gitleaks.toml cannot
         # allowlist away its leaks behind our back.
@@ -587,20 +643,17 @@ def scan_root(root: Path) -> list[dict]:
     # job is finding things.
     if r.returncode != 0:
         raise RuntimeError(f"gitleaks failed on {root}: {(r.stderr or out).strip()[:400]}")
-    if not out:
-        return []  # completed, found nothing
-    try:
-        hits = json.loads(out)
-        missing = {k for h in hits for k in REPORT_KEYS if k not in h}
-    except (ValueError, TypeError, AttributeError) as e:
-        raise RuntimeError(f"gitleaks returned unreadable output for {root}: {e}") from None
-    if missing:
-        # Checked here, where the report is parsed, so a schema change in some future
-        # gitleaks reads as a scan failure like any other rather than as a KeyError
-        # tracebacking out of the CLI or dropping a request half way through.
-        raise RuntimeError(f"gitleaks report for {root} is missing "
-                           + ", ".join(sorted(missing)))
-    return hits
+    hits = _report(out, root)
+    notes, n = [], 0
+    for line in r.stderr.splitlines():
+        m = TOO_LARGE.search(line)
+        if not m or is_skipped(m.group(1).strip()):
+            continue
+        more, note = scan_large(Path(m.group(1).strip()))
+        hits += more
+        n += not note
+        notes += [note] if note else []
+    return hits, notes, n
 
 
 def root_ignore_warnings(roots: list[Path]) -> list[str]:
@@ -621,9 +674,11 @@ def root_ignore_warnings(roots: list[Path]) -> list[str]:
 def scan(roots: list[str], progress: bool = False,
          failures: list[str] | None = None,
          suppressed: list[Finding] | None = None,
-         warnings: list[str] | None = None) -> list[Finding]:
+         warnings: list[str] | None = None,
+         stats: dict | None = None, history: bool = False) -> list[Finding]:
     """A first run over a developer's whole code directory takes minutes, so say
-    what is happening rather than looking hung."""
+    what is happening rather than looking hung. `stats` receives counts that are
+    not findings: large files scanned in chunks, copies rejoined."""
     wanted = [Path(r).expanduser() for r in roots]
     paths = [p for p in wanted if p.exists()]
     if wanted and not paths:
@@ -636,33 +691,40 @@ def scan(roots: list[str], progress: bool = False,
     failures = [] if failures is None else failures
     suppressed = [] if suppressed is None else suppressed
     warnings = [] if warnings is None else warnings
+    stats = {} if stats is None else stats
     del failures[:], suppressed[:], warnings[:]
+    stats.clear()
+    stats.update(large_files=0, rejoined=0)
     warnings += root_ignore_warnings(paths)
     raw: list[dict] = []
+    dead = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = {pool.submit(scan_root, p): p for p in paths}
         for done, future in enumerate(as_completed(futures), start=1):
             root = display_path(str(futures[future]))
             try:
-                hits = future.result()
+                hits, notes, large = future.result()
             except (RuntimeError, OSError) as e:
                 # One unreadable root must not throw away what the others found,
                 # but it must not pass unnoticed either.
                 failures.append(f"{root}: {e}")
+                dead += 1
                 if progress:
                     print(f"  [{done}/{len(paths)}] {root} FAILED", flush=True)
                 continue
             raw += hits
+            failures += notes
+            stats["large_files"] += large
             if progress:
                 print(f"  [{done}/{len(paths)}] {root} "
                       f"({len(hits)} hit{'' if len(hits) == 1 else 's'})", flush=True)
     if failures:
-        if len(failures) == len(paths):
+        if dead == len(paths):
             # Nothing was scanned at all. Returning an empty list here would read as
             # a clean machine, which is the one thing this tool must never do.
             raise RuntimeError("; ".join(failures))
         if progress:
-            print(f"  {len(failures)} root(s) could not be scanned:", flush=True)
+            print(f"  {len(failures)} root(s) or file(s) could not be scanned:", flush=True)
             for f in failures:
                 print(f"    {f[:200]}", flush=True)
 
@@ -1652,12 +1714,14 @@ class Handler(BaseHTTPRequestHandler):
             failures: list[str] = []
             dropped: list[Finding] = []
             warnings: list[str] = []
+            stats: dict = {}
             try:
                 found = scan(self.state["roots"], failures=failures, suppressed=dropped,
-                             warnings=warnings)
+                             warnings=warnings, stats=stats,
+                             history=self.state.get("history", False))
                 # Live results are kept by value, so a rescan does not forget them.
                 found = apply_live(found, dropped, self.state.get("live", {}))
-                published = _scan_state(found, failures, dropped, warnings)
+                published = _scan_state(found, failures, dropped, warnings, stats)
             except (RuntimeError, OSError) as e:
                 # scan raises when no root could be read at all, and grouping
                 # shells out to git. Answer with the reason rather than dropping
@@ -1710,13 +1774,14 @@ class Handler(BaseHTTPRequestHandler):
             "failures": list(scanned["failures"]),
             "warnings": list(scanned["warnings"]),
             "suppressed": scanned["suppressed"],
+            "stats": dict(scanned["stats"]),
             "results": list(self.state.get("results", {}).values()),
         }
 
 
 def _scan_state(findings: list[Finding], failures: list[str] | None,
                 suppressed: list[Finding] | None = None,
-                warnings: list[str] | None = None) -> dict:
+                warnings: list[str] | None = None, stats: dict | None = None) -> dict:
     """Everything a rescan replaces, in one object. Assigning groups, failures and
     the timestamp separately lets a reader pair one scan's findings with another
     scan's failure list, and a run whose roots could not be read would then show
@@ -1727,6 +1792,7 @@ def _scan_state(findings: list[Finding], failures: list[str] | None,
         "failures": list(failures or []),
         "warnings": list(warnings or []),
         "suppressed": suppression_summary(suppressed or []),
+        "stats": dict(stats or {}),
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -1735,9 +1801,11 @@ def serve(findings: list[Finding], roots: list[str], apply_mode: bool,
           open_browser: bool = True, failures: list[str] | None = None,
           suppressed: list[Finding] | None = None,
           warnings: list[str] | None = None,
-          live: dict[str, tuple[str, str]] | None = None) -> str:
+          live: dict[str, tuple[str, str]] | None = None,
+          stats: dict | None = None, history: bool = False) -> str:
     Handler.state = {
-        "scan": _scan_state(findings, failures, suppressed, warnings),
+        "scan": _scan_state(findings, failures, suppressed, warnings, stats),
+        "history": history,
         "live": live or {},
         # What happened to each row this session, kept here so a reload or an undo
         # shows the truth rather than whatever the page last remembered.
@@ -1886,13 +1954,15 @@ def main(argv: list[str] | None = None) -> int:
     failures: list[str] = []
     dropped: list[Finding] = []
     warnings: list[str] = []
+    stats: dict = {}
     try:
         if not (a.command == "scan" and a.json):
             scope = "quick" if a.quick else ("custom" if a.root else "home")
             print(f"secret-vacuum  |  gitleaks {gitleaks_version()}  |  "
                   f"{scope} scope, {len(roots)} root(s)...")
         findings = scan(roots, progress=not (a.command == "scan" and a.json),
-                        failures=failures, suppressed=dropped, warnings=warnings)
+                        failures=failures, suppressed=dropped, warnings=warnings,
+                        stats=stats)
     except (RuntimeError, OSError) as e:
         # Every root failed, or the scanner is not installed at all. Say why,
         # rather than printing a traceback.
@@ -1908,14 +1978,14 @@ def main(argv: list[str] | None = None) -> int:
         if a.json:
             print(json.dumps({"findings": [g.public() for g in group_findings(findings)],
                               "suppressed": suppression_summary(dropped),
-                              "failures": failures, "warnings": warnings}, indent=1))
+                              "failures": failures, "warnings": warnings, **stats}, indent=1))
         else:
             print_table(findings, failures, dropped, warnings)
         # 0 full scan, 1 some roots could not be read, 2 nothing could be (above).
         return 1 if failures else 0
 
     serve(findings, roots, a.apply, open_browser=not a.no_browser, failures=failures,
-          suppressed=dropped, warnings=warnings, live=live)
+          suppressed=dropped, warnings=warnings, live=live, stats=stats)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:
