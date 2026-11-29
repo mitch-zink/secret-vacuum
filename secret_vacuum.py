@@ -37,7 +37,6 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from urllib.parse import parse_qs, quote, unquote, urlparse
-from urllib.request import url2pathname
 
 HOME = Path.home()
 STATE = Path(os.environ.get("SECRET_VACUUM_HOME", HOME / ".secret-vacuum"))
@@ -582,8 +581,10 @@ def history_source(entry_dir: str) -> str:
         res = json.loads(Path(entry_dir, "entries.json").read_text()).get("resource", "")
     except (OSError, ValueError, AttributeError):
         return ""
-    # url2pathname, not the bare path: file:///C:/x parses to "/C:/x" on Windows.
-    return url2pathname(urlparse(res).path) if res.startswith("file:") else res
+    if not res.startswith("file:"):
+        return res
+    # file:///C:/x parses to "/C:/x": drop the slash before a drive letter.
+    return os.path.normpath(re.sub(r"^/([A-Za-z]:)", r"\1", unquote(urlparse(res).path)))
 
 
 def _home_rel(path: str) -> str:
