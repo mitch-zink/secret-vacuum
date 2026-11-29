@@ -1793,7 +1793,7 @@ def test_large_file_is_scanned_in_chunks(tmp_path: Path):
     """gitleaks skips a file over 10 MB without a word at --log-level error. The
     chunked rescan must find a secret on the last line, at the right line."""
     sandbox(tmp_path)
-    root = tmp_path / "root"
+    root = tmp_path / "root dir"  # gitleaks quotes a path with a space in its log
     root.mkdir()
     line = _big_file(root / "big.log", 110_000, f"token = {FAKE_PAT}")
     stats: dict = {}
@@ -1864,7 +1864,7 @@ def test_too_large_regex_matches_real_gitleaks_output(tmp_path: Path):
                         "--report-format", "json", "--report-path", "-"],
                        capture_output=True, text=True)
     paths = [m.group(1).strip() for ln in r.stderr.splitlines() if (m := sv.TOO_LARGE.search(ln))]
-    assert paths == [str(tmp_path / "big.log")], r.stderr[-400:]
+    assert [sv._log_path(p) for p in paths] == [str(tmp_path / "big.log")], r.stderr[-400:]
 
 
 def test_default_roots_split_and_deny(tmp_path: Path):

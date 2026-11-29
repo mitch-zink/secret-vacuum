@@ -802,9 +802,20 @@ def scan_root(root: Path) -> tuple[list[dict], list[Path]]:
     # job is finding things.
     if r.returncode != 0:
         raise RuntimeError(f"gitleaks failed on {root}: {(r.stderr or out).strip()[:400]}")
-    large = [Path(m.group(1).strip()) for line in r.stderr.splitlines()
-             if (m := TOO_LARGE.search(line)) and not is_skipped(m.group(1).strip())]
-    return _report(out, root), large
+    large = [p for line in r.stderr.splitlines()
+             if (m := TOO_LARGE.search(line)) and not is_skipped(p := _log_path(m.group(1)))]
+    return _report(out, root), [Path(p) for p in large]
+
+
+def _log_path(raw: str) -> str:
+    """gitleaks logs a path bare, or JSON-quoted when it holds a space."""
+    raw = raw.strip()
+    if raw.startswith('"'):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw.strip('"')
+    return raw
 
 
 def root_ignore_warnings(roots: list[Path]) -> list[str]:
