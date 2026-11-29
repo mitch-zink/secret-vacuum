@@ -423,9 +423,16 @@ class Finding:
         return base_name(self.path) not in REDACT_ONLY and self.editable
 
     @property
+    def lock(self) -> str:
+        """Why no edit is possible here, or "" when one is."""
+        if self.detector == "history":
+            return "in git history: rotate it, history is not rewritten"
+        return lock_reason(self.path)
+
+    @property
     def editable(self) -> bool:
         """False where any edit is worse than the leak it removes."""
-        return not lock_reason(self.path)
+        return not self.lock
 
     @property
     def state(self) -> tuple[str, str]:
@@ -523,7 +530,8 @@ class Group:
             **self._bundle(),
             "removable": self.removable,
             "editable": self.editable,
-            "locked": next((r for m in self.members if (r := lock_reason(m.path))), ""),
+            "locked": next((r for m in self.members if (r := m.lock)), ""),
+            "in_history": sum(m.detector == "history" for m in self.members),
             "suggested": self.suggested,
             "detector": "schema" if any(m.detector == "schema" for m in self.members) else "pattern",
             "state": self.lead.state[0],
@@ -761,6 +769,43 @@ def root_ignore_warnings(roots: list[Path]) -> list[str]:
     return out
 
 
+def repos_under(roots: list[Path]) -> list[Path]:
+    """One path per repository. Worktrees share history, so dedupe on the
+    common git dir; do not descend into a repository once found."""
+    seen: dict[str, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+            if ".git" in dirnames or ".git" in filenames:
+                r = subprocess.run([_binary("git"), "-C", dirpath, "rev-parse",
+                                    "--path-format=absolute", "--git-common-dir"],
+                                   capture_output=True, text=True)
+                if r.returncode == 0:
+                    seen.setdefault(os.path.normpath(r.stdout.strip()), Path(dirpath))
+                dirnames[:] = []
+                continue
+            dirnames[:] = sorted(d for d in dirnames if not is_skipped(f"{dirpath}/{d}/"))
+    return sorted(seen.values())
+
+
+def scan_history(repo: Path) -> list[dict]:
+    """Every commit on every ref. The file becomes repo@commit:path, which is
+    where the value is and why it cannot be edited, only rotated."""
+    r = subprocess.run([
+        _binary("gitleaks"), "git", str(repo), "--log-opts=--all",
+        "--report-format", "json", "--report-path", "-", "--no-banner",
+        "--log-level", "error", "--exit-code", "0", "--config", str(CONFIG_FILE),
+        "--gitleaks-ignore-path", str(IGNORE_FILE) if IGNORE_FILE.exists() else os.devnull,
+    ], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"gitleaks git failed: {(r.stderr or r.stdout).strip()[:400]}")
+    hits = _report(r.stdout, repo)
+    for h in hits:
+        h["File"] = f"{repo}@{str(h.get('Commit', ''))[:8]}:{h['File']}"
+    return hits
+
+
 def scan(roots: list[str], progress: bool = False,
          failures: list[str] | None = None,
          suppressed: list[Finding] | None = None,
@@ -788,8 +833,17 @@ def scan(roots: list[str], progress: bool = False,
     warnings += root_ignore_warnings(paths)
     raw: list[dict] = []
     dead = 0
+    history_hits: list[dict] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = {pool.submit(scan_root, p): p for p in paths}
+        # Git history rides the same pool: a pushed-then-deleted key is invisible
+        # in the working tree and still in every clone.
+        repos = {pool.submit(scan_history, r): r for r in (repos_under(paths) if history else [])}
+        for future in as_completed(repos):
+            try:
+                history_hits += future.result()
+            except (RuntimeError, OSError) as e:
+                failures.append(f"{display_path(str(repos[future]))} history: {e}")
         for done, future in enumerate(as_completed(futures), start=1):
             root = display_path(str(futures[future]))
             try:
@@ -819,7 +873,9 @@ def scan(roots: list[str], progress: bool = False,
                 print(f"    {f[:200]}", flush=True)
 
     found: dict[str, Finding] = {}
-    for h in raw:
+    for h in history_hits:
+        h["_history"] = True
+    for h in raw + history_hits:
         path = norm_path(h.get("SymlinkFile") or h["File"])
         f = Finding(
             fingerprint=h["Fingerprint"],
@@ -831,6 +887,7 @@ def scan(roots: list[str], progress: bool = False,
             entropy=h.get("Entropy", 0.0),
             secret=clean_secret(h["Secret"]),
             match=h.get("Match", ""),
+            detector="history" if h.get("_history") else "pattern",
         )
         found.setdefault(f.fingerprint, f)
 
@@ -864,7 +921,7 @@ def scan(roots: list[str], progress: bool = False,
         print(f"  {len(dropped)} finding(s) suppressed: "
               + ", ".join(f"{n} {k}" for k, n in by_rule.most_common()), flush=True)
     for f in kept:
-        f.tracked = git_tracked(f.path)
+        f.tracked = f.detector != "history" and git_tracked(f.path)
     return sorted(kept, key=lambda f: (not f.tracked, f.path, f.start_line))
 
 
@@ -2054,6 +2111,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="with env: also list credential-shaped variables in running containers")
     ap.add_argument("--keychain", action="store_true",
                     help="with env: also inventory the OS keystore (names only, never values)")
+    ap.add_argument("--history", action="store_true",
+                    help="also scan the git history of every repository in scope (slow); "
+                         "a value found there can only be rotated")
     ap.add_argument("--no-filter", action="store_true",
                     help="report every finding, including the ones the suppressors would drop")
     a = ap.parse_args(argv)
@@ -2084,7 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"{scope} scope, {len(roots)} root(s)...")
         findings = scan(roots, progress=not (a.command == "scan" and a.json),
                         failures=failures, suppressed=dropped, warnings=warnings,
-                        stats=stats)
+                        stats=stats, history=a.history)
         failures += unlisted
     except (RuntimeError, OSError) as e:
         # Every root failed, or the scanner is not installed at all. Say why,
@@ -2108,7 +2168,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if failures else 0
 
     serve(findings, roots, a.apply, open_browser=not a.no_browser, failures=failures,
-          suppressed=dropped, warnings=warnings, live=live, stats=stats)
+          suppressed=dropped, warnings=warnings, live=live, stats=stats, history=a.history)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

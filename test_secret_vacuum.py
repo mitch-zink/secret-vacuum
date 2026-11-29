@@ -1952,6 +1952,41 @@ def test_editor_history_bundle_spans_versions(tmp_path: Path):
                            finding(str(d / "33dR"), FAKE_STRIPE)])[0].public()
     assert g["bundle_display"] == "VS Code history of ~/proj/.env" and g["editor_history"]
 
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@x.com",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+def test_history_finds_deleted_secret_and_locks_it(tmp_path: Path):
+    sandbox(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "conf.py").write_text(f'TOKEN = "{FAKE_PAT}"\n')
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add")
+    (repo / "conf.py").write_text("TOKEN = None\n")
+    _git(repo, "commit", "-qam", "remove")
+    assert not sv.scan([str(repo)]), "the working tree is clean"
+    groups = sv.group_findings(sv.scan([str(repo)], history=True))
+    g = [g for g in groups if g.lead.secret == FAKE_PAT]
+    assert len(g) == 1, [x.lead.rule for x in groups]
+    pub = g[0].public()
+    assert pub["in_history"] == 1 and pub["editable"] is False and pub["suggested"] == "ignore"
+    assert "@" in pub["paths"][0] and "conf.py" in pub["paths"][0]
+
+
+def test_history_dedupes_worktrees(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "a").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "a")
+    _git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "-b", "wt")
+    assert sv.repos_under([tmp_path]) == [repo]
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = []
