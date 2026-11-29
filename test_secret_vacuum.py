@@ -603,8 +603,15 @@ def test_all_shell_startup_files_are_scanned(tmp_path: Path):
     for hist in (".zsh_history", ".bash_history", "ConsoleHost_history.txt"):
         assert not sv.Finding("f", str(Path.home() / hist), "r", "d", 1, 1, 0.0,
                               FAKE_STRIPE).removable, "history stays redact-only"
-    # and the default scope is the whole home directory, not an allow-list
-    assert sv.default_roots() == [str(Path.home())]
+    # and the default scope is the whole home directory, not an allow-list: every
+    # root sits under home, and every non-denied top-level entry is covered
+    roots = sv.default_roots()
+    home = Path.home()
+    assert roots and all(Path(r).is_relative_to(home) for r in roots)
+    for child in home.iterdir():
+        if child.is_symlink() or sv.is_skipped(str(child) + ("/" if child.is_dir() else "")):
+            continue
+        assert any(Path(r) == child or Path(r).is_relative_to(child) for r in roots), child
 
 
 # --------------------------------------------------------------- guarantee 3: server is locked down
@@ -1293,7 +1300,9 @@ def test_no_authors_home_directory_is_baked_into_the_tool(tmp_path: Path):
     # Every curated root is relative to whatever home the tool runs as.
     for r in sv.QUICK_ROOTS:
         assert not r.startswith(("/", "~", "\\")) and ":" not in r, f"{r} is not portable"
-    assert sv.default_roots() == [str(Path.home())]
+    for p in sv.SPLIT:
+        assert not p.startswith(("/", "~", "\\")) and "GitHub" not in p, f"{p} names someone's folder"
+    assert all(Path(r).is_relative_to(Path.home()) for r in sv.default_roots())
 
 
 # ----------------------------------------------------- suppression is visible
@@ -1842,6 +1851,37 @@ def test_too_large_regex_matches_real_gitleaks_output(tmp_path: Path):
                        capture_output=True, text=True)
     paths = [m.group(1).strip() for ln in r.stderr.splitlines() if (m := sv.TOO_LARGE.search(ln))]
     assert paths == [str(tmp_path / "big.log")], r.stderr[-400:]
+
+
+def test_default_roots_split_and_deny(tmp_path: Path):
+    """Home is split so the pool has work for every worker; denied and symlinked
+    folders are not roots."""
+    home = tmp_path / "home"
+    for d in ("Library/Caches/x", "Library/Application Support/App", "Documents/GitHub/repo",
+              "Documents/notes", ".ssh", "real"):
+        (home / d).mkdir(parents=True)
+    (home / ".zshrc").write_text("x\n")
+    for d in ("Documents/GitHub/repo", "Documents/notes", "Library/Application Support/App"):
+        (home / d / "f.txt").write_text("x\n")
+    (home / "link").symlink_to(home / "real", target_is_directory=True)
+    real_home = sv.Path.home
+    sv.Path.home = staticmethod(lambda: home)
+    try:
+        roots = set(sv.default_roots())
+    finally:
+        sv.Path.home = real_home
+    want = {home / "Library/Application Support/App", home / "Documents/GitHub/repo",
+            home / "Documents/notes/f.txt", home / ".ssh", home / ".zshrc", home / "real"}
+    assert {str(w) for w in want} <= roots
+    assert str(home / "Library/Caches") not in roots and str(home / "Library") not in roots
+    assert str(home / "link") not in roots, "a symlinked folder is not followed"
+    assert not any("Caches" in r for r in roots)
+
+
+def test_quick_roots_skip_transcripts():
+    assert ".claude" not in sv.QUICK_ROOTS and ".cursor" not in sv.QUICK_ROOTS
+    assert not any(r.startswith((".claude/projects", ".claude/file-history")) for r in sv.QUICK_ROOTS)
+    assert ".claude/history.jsonl" in sv.QUICK_ROOTS, "pasted credentials live in prompt history"
 
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

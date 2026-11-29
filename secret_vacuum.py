@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import functools
 import hashlib
 import hmac
@@ -57,7 +58,11 @@ QUICK_ROOTS = [
     ".m2/settings.xml", ".gradle/gradle.properties", ".cargo/credentials.toml",
     ".git-credentials", ".config/git", ".config/gh", ".pgpass", ".my.cnf",
     # editors and agents: 2026 stealers target these directly
-    ".claude.json", ".claude", ".cursor", ".continue", ".codeium", ".aider.conf.yml",
+    # agent config, not transcripts: ~/.claude/projects alone is gigabytes, and the
+    # full scan covers it
+    ".claude.json", ".claude/settings.json", ".claude/settings.local.json",
+    ".claude/.credentials.json", ".claude/history.jsonl", ".claude/skills",
+    ".claude/agents", ".claude/commands", ".cursor/mcp.json", ".continue", ".codeium", ".aider.conf.yml",
     ".config/configstore",
     # every shell startup file, because an exported token lives in whichever one
     # set it and the live environment has no file to remove
@@ -88,9 +93,38 @@ def quick_roots() -> list[str]:
     return [str(home / r) for r in QUICK_ROOTS if (home / r).exists()]
 
 
-def default_roots() -> list[str]:
-    """Everything you own. The deny-list, not an allow-list, decides what is out."""
-    return [str(Path.home())]
+# Folders split one level deeper, so the pool runs eight gitleaks at once instead
+# of one over the whole home directory.
+# Patterns, matched with fnmatch on the path relative to home. "Documents/*" splits
+# whatever code folder a person keeps there without naming anyone's.
+SPLIT = ("Library", "Library/Application Support", "Documents", "Documents/*",
+         "AppData", "AppData/Roaming", "AppData/Local", ".claude", ".claude/projects")
+
+
+def default_roots(failures: list[str] | None = None) -> list[str]:
+    """Everything you own. The deny-list, not an allow-list, decides what is out.
+    Symlinked folders are skipped, as gitleaks skips them inside a parent root."""
+    home, out = Path.home(), []
+
+    def walk(d: Path) -> None:
+        try:
+            children = sorted(d.iterdir())
+        except OSError as e:
+            if failures is not None:
+                failures.append(f"{display_path(str(d))}: could not list ({e.strerror or e})")
+            return
+        for c in children:
+            if c.is_symlink() or is_skipped(str(c) + ("/" if c.is_dir() else "")):
+                continue
+            rel = c.relative_to(home).as_posix()
+            if c.is_dir() and any(rel.count("/") == p.count("/") and fnmatch.fnmatchcase(rel, p)
+                                  for p in SPLIT):
+                walk(c)
+            else:
+                out.append(str(c))
+
+    walk(home)
+    return out
 
 
 def norm_path(path: str) -> str:
@@ -1950,7 +1984,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.no_filter:
         SUPPRESSORS.clear()
-    roots = a.root or (quick_roots() if a.quick else default_roots())
+    unlisted: list[str] = []  # folders default_roots could not open; scan() clears failures
+    roots = a.root or (quick_roots() if a.quick else default_roots(unlisted))
     failures: list[str] = []
     dropped: list[Finding] = []
     warnings: list[str] = []
@@ -1963,6 +1998,7 @@ def main(argv: list[str] | None = None) -> int:
         findings = scan(roots, progress=not (a.command == "scan" and a.json),
                         failures=failures, suppressed=dropped, warnings=warnings,
                         stats=stats)
+        failures += unlisted
     except (RuntimeError, OSError) as e:
         # Every root failed, or the scanner is not installed at all. Say why,
         # rather than printing a traceback.
