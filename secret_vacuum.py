@@ -2093,10 +2093,20 @@ def _print_suppressed(suppressed: list[Finding] | None) -> None:
         print("  re-run with --no-filter to see them.")
 
 
+def tool_version() -> str:
+    """Short commit of this clone, so a status line says which build produced it."""
+    try:
+        r = subprocess.run([_binary("git"), "-C", str(Path(__file__).resolve().parent), "rev-parse",
+                            "--short", "HEAD"], capture_output=True, text=True)
+    except (OSError, RuntimeError):
+        return "unknown"
+    return r.stdout.strip() or "unknown"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="secret-vacuum", description=__doc__.splitlines()[0])
     ap.add_argument("command", nargs="?", default="ui",
-                    choices=("ui", "scan", "undo", "env"))
+                    choices=("ui", "scan", "status", "undo", "env"))
     ap.add_argument("--root", action="append", default=[], metavar="PATH",
                     help="scan this path instead of the defaults (repeatable)")
     ap.add_argument("--apply", action="store_true", help="allow changes; without it the UI is read only")
@@ -2138,11 +2148,12 @@ def main(argv: list[str] | None = None) -> int:
     warnings: list[str] = []
     stats: dict = {}
     try:
-        if not (a.command == "scan" and a.json):
+        quiet = a.command == "status" or (a.command == "scan" and a.json)
+        if not quiet:
             scope = "quick" if a.quick else ("custom" if a.root else "home")
             print(f"secret-vacuum  |  gitleaks {gitleaks_version()}  |  "
                   f"{scope} scope, {len(roots)} root(s)...")
-        findings = scan(roots, progress=not (a.command == "scan" and a.json),
+        findings = scan(roots, progress=not quiet,
                         failures=failures, suppressed=dropped, warnings=warnings,
                         stats=stats, history=a.history)
         failures += unlisted
@@ -2156,6 +2167,21 @@ def main(argv: list[str] | None = None) -> int:
         findings = run_live_verification(findings)
         live = {f.digest: f.live for f in findings if f.live[0]}
         findings = apply_live(findings, dropped, live)
+
+    if a.command == "status":
+        # One line that proves a machine clean and is safe to paste anywhere:
+        # counts only, never a value, a masked value or a path.
+        groups = group_findings(findings)
+        print(json.dumps({
+            "tool": "secret-vacuum", "version": tool_version(), "gitleaks": gitleaks_version(),
+            "scope": "quick" if a.quick else ("custom" if a.root else "home"),
+            "history": a.history,
+            "scanned_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "open": len(groups),
+            "rotate": sum(1 for g in groups if g.tracked or any(m.detector == "history" for m in g.members)),
+            "failures": len(failures), "suppressed": len(dropped), **stats,
+        }, separators=(",", ":")))
+        return 0 if not groups and not failures else 3
 
     if a.command == "scan":
         if a.json:

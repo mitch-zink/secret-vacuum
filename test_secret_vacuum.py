@@ -1987,6 +1987,29 @@ def test_history_dedupes_worktrees(tmp_path: Path):
     _git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "-b", "wt")
     assert sv.repos_under([tmp_path]) == [repo]
 
+
+def test_status_exit_codes_and_no_values(tmp_path: Path):
+    sandbox(tmp_path)
+    clean, dirty = tmp_path / "clean", tmp_path / "dirty"
+    clean.mkdir()
+    dirty.mkdir()
+    (clean / "a.txt").write_text("nothing\n")
+    (dirty / "creds.env").write_text(f"token = {FAKE_PAT}\n")
+
+    def run(root: Path) -> tuple[int, str]:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = sv.main(["status", "--root", str(root)])
+        return code, out.getvalue()
+
+    code, out = run(clean)
+    line = json.loads(out)
+    assert code == 0 and line["open"] == 0 and line["failures"] == 0
+    assert out.count("\n") == 1, "one line, nothing else"
+    code, out = run(dirty)
+    assert code == 3 and json.loads(out)["open"] == 1
+    for leak in (FAKE_PAT, FAKE_PAT[:4], "creds.env", str(dirty)):
+        assert leak not in out, f"status must not carry {leak!r}"
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = []
