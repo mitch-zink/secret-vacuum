@@ -793,6 +793,15 @@ def scan(roots: list[str], progress: bool = False,
 
     found = {k: f for k, f in found.items() if f"sv:{f.sha8}" not in skip}
     kept, dropped = partition(list(found.values()))
+    # A copy of a real credential is still a copy, wherever a filter would have
+    # hidden it. Left out, cleaning the credential leaves its transcript copies.
+    real = {f.digest for f in kept}
+    rejoined = [f for f in dropped if f.digest in real]
+    for f in rejoined:
+        f.suppressed_by = f.suppressed_why = ""
+    kept += rejoined
+    dropped = [f for f in dropped if f.digest not in real]
+    stats["rejoined"] = len(rejoined)
     suppressed.extend(dropped)
     if progress and dropped:
         by_rule = Counter(f.suppressed_by for f in dropped)

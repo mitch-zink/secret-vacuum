@@ -1883,6 +1883,22 @@ def test_quick_roots_skip_transcripts():
     assert not any(r.startswith((".claude/projects", ".claude/file-history")) for r in sv.QUICK_ROOTS)
     assert ".claude/history.jsonl" in sv.QUICK_ROOTS, "pasted credentials live in prompt history"
 
+
+def test_suppressed_copy_rejoins_real_group(tmp_path: Path):
+    """The same value is a real finding in .env and a session-log hit in a
+    transcript. The transcript copy joins the group instead of being hidden."""
+    sandbox(tmp_path)
+    root = tmp_path / "root"
+    (root / ".claude/projects/p").mkdir(parents=True)
+    value = "Qm7Lx2Np9" + "Rt4Vw8Zk3Hs6"
+    (root / ".env").write_text(f"SERVICE_API_KEY={value}\n")
+    (root / ".claude/projects/p/a.jsonl").write_text(f'{{"text": "api_key = {value}"}}\n')
+    stats: dict = {}
+    found = sv.scan([str(root)], stats=stats)
+    groups = [g for g in sv.group_findings(found) if g.lead.secret == value]
+    assert len(groups) == 1 and len(groups[0].members) == 2, [f.path for f in found]
+    assert stats["rejoined"] == 1
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = []
