@@ -1912,6 +1912,8 @@ def test_suppressed_copy_rejoins_real_group(tmp_path: Path):
     groups = [g for g in sv.group_findings(found) if g.lead.secret == value]
     assert len(groups) == 1 and len(groups[0].members) == 2, [f.path for f in found]
     assert stats["rejoined"] == 1
+    assert groups[0].public()["bundle"] == sv._home_rel(str(root / ".env")), \
+        "an echoed transcript copy does not split a secret off its file's bundle"
 
 
 def _editor_history(root: Path, original: Path, ids: list[str], body: str) -> Path:

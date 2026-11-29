@@ -395,6 +395,9 @@ class Finding:
     tracked: bool = False
     suppressed_by: str = ""
     suppressed_why: str = ""
+    # A copy in a usually-filtered place (a transcript, a log) that joined a real
+    # finding's row. Still cleaned with it; not what decides its bundle.
+    rejoined: bool = False
 
     @property
     def digest(self) -> str:
@@ -503,11 +506,16 @@ class Group:
         return "remove" if all(m.suggested == "remove" for m in self._editable) else "redact"
 
     def _bundle(self) -> dict:
-        units = {unit_of(m.path) for m in self.members}
+        # Where the secret lives, not where it was echoed: rejoined transcript and
+        # log copies are cleaned with the row but do not split it off its file.
+        units = {unit_of(m.path) for m in self.members if not m.rejoined} or \
+            {unit_of(m.path) for m in self.members}
         if len(units) != 1:
             return {"bundle": "", "bundle_display": "", "editor_history": False}
-        return {"bundle": _home_rel(units.pop()), "bundle_display": unit_label(self.lead.path),
-                "editor_history": bool(EDITOR_HISTORY.match(self.lead.path))}
+        unit = units.pop()
+        lead = next(m for m in self.members if unit_of(m.path) == unit)
+        return {"bundle": _home_rel(unit), "bundle_display": unit_label(lead.path),
+                "editor_history": bool(EDITOR_HISTORY.match(lead.path))}
 
     def public(self) -> dict:
         return {
@@ -688,6 +696,8 @@ def large_note(path: Path) -> str:
         size = path.stat().st_size
         with open(path, "rb") as fh:
             head = fh.read(8192)
+    except FileNotFoundError:
+        return "gone"  # deleted since gitleaks listed it: nothing left to scan
     except OSError as e:
         return f"{display_path(str(path))}: could not read ({e.strerror or e})"
     if b"\0" in head:
@@ -732,7 +742,7 @@ def scan_large(path: Path) -> tuple[list[dict], str]:
     back. scan() runs the chunks in parallel; this is the one-file form."""
     note = large_note(path)
     if note:
-        return [], note
+        return [], "" if note in ("binary", "gone") else note
     skip = ignored_fingerprints()
     return [h for chunk, offset in _chunks(path) for h in _scan_chunk(path, chunk, offset, skip)], ""
 
@@ -757,6 +767,8 @@ def scan_large_files(pool: ThreadPoolExecutor, paths: list[Path], failures: list
         note = large_note(path)
         if note == "binary":
             stats["large_binary"] += 1
+            continue
+        if note == "gone":
             continue
         if note:
             failures.append(note)
@@ -899,7 +911,7 @@ def scan(roots: list[str], progress: bool = False,
     dead = 0
     large: list[Path] = []
     history_hits: list[dict] = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
         futures = {pool.submit(scan_root, p): p for p in paths}
         # Git history rides the same pool: a pushed-then-deleted key is invisible
         # in the working tree and still in every clone.
@@ -979,6 +991,7 @@ def scan(roots: list[str], progress: bool = False,
     rejoined = [f for f in dropped if f.digest in real]
     for f in rejoined:
         f.suppressed_by = f.suppressed_why = ""
+        f.rejoined = True
     kept += rejoined
     dropped = [f for f in dropped if f.digest not in real]
     stats["rejoined"] = len(rejoined)
