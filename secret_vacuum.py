@@ -414,6 +414,8 @@ class Finding:
         only the default for files that are nothing but credential."""
         if not self.editable:
             return "ignore"
+        if EDITOR_HISTORY.match(self.path):
+            return "remove"  # a snapshot is a whole old copy of the file
         return "remove" if self.removable and CREDENTIAL_FILES.match(base_name(self.path)) else "redact"
 
     @property
@@ -539,11 +541,38 @@ def mask(value: str) -> str:
     return DOT * len(v) if len(v) <= 12 else v[:4] + DOT * 6 + v[-4:]
 
 
-def display_path(path: str) -> str:
+# An editor's local history: every saved version of a file, kept as a whole copy
+# in User/History/<hash>/<id>, with entries.json naming the original file.
+EDITOR_HISTORY = re.compile(
+    r"(?i)^(?P<dir>.*[\\/](?P<app>Code - Insiders|Code|Cursor|Windsurf|VSCodium)"
+    r"[\\/]User[\\/]History[\\/][^\\/]+)[\\/](?P<id>[^\\/]+)$")
+
+
+@functools.lru_cache(maxsize=None)
+def history_source(entry_dir: str) -> str:
+    """The file a local-history folder holds versions of, or "" if unreadable."""
+    try:
+        res = json.loads(Path(entry_dir, "entries.json").read_text()).get("resource", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return unquote(urlparse(res).path) if res.startswith("file:") else res
+
+
+def _home_rel(path: str) -> str:
     try:
         return "~/" + str(Path(path).relative_to(HOME))
     except ValueError:
         return path
+
+
+def display_path(path: str) -> str:
+    """Home-relative, and an editor history snapshot by the file it is a copy of:
+    History/5938bae1/1pIH tells nobody that it is last month's .env."""
+    m = EDITOR_HISTORY.match(str(path))
+    if m and m["id"] != "entries.json" and (src := history_source(m["dir"])):
+        app = "VS Code" if m["app"].lower() == "code" else m["app"]
+        return f"{app} history of {_home_rel(src)} ({m['id']})"
+    return _home_rel(path)
 
 
 # --------------------------------------------------------------------------- scan
@@ -1508,7 +1537,29 @@ def _remove_one(batch: Path, f: Finding, moved: set[str], entries: list[dict]) -
         return {"fingerprint": f.fingerprint, "ok": False, "detail": f"could not move: {e.strerror or e}"}
     moved.add(f.path)
     entries.append({"path": f.path, "action": "remove", "rule": f.rule, "sha8": f.sha8})
-    return {"fingerprint": f.fingerprint, "ok": True, "detail": "moved to trash"}
+    detail = "moved to trash"
+    if (m := EDITOR_HISTORY.match(f.path)) and not _prune_history_index(batch, m, moved):
+        detail += "; editor history index not updated"
+    return {"fingerprint": f.fingerprint, "ok": True, "detail": detail}
+
+
+def _prune_history_index(batch: Path, m: re.Match, moved: set[str]) -> bool:
+    """Drop a removed snapshot from its entries.json, so the editor's index does
+    not point at a missing file. The index is stashed once per batch first, and
+    undo moves that copy back with the snapshot."""
+    idx = Path(m["dir"], "entries.json")
+    try:
+        if not idx.exists():
+            return True
+        if str(idx) not in moved:
+            _stash(batch, idx)
+            moved.add(str(idx))
+        doc = json.loads(idx.read_text())
+        doc["entries"] = [e for e in doc.get("entries", []) if e.get("id") != m["id"]]
+        idx.write_text(json.dumps(doc))
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def add_ignore(f: Finding) -> None:

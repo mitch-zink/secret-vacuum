@@ -1899,6 +1899,40 @@ def test_suppressed_copy_rejoins_real_group(tmp_path: Path):
     assert len(groups) == 1 and len(groups[0].members) == 2, [f.path for f in found]
     assert stats["rejoined"] == 1
 
+
+def _editor_history(root: Path, original: Path, ids: list[str], body: str) -> Path:
+    d = root / "Library/Application Support/Code/User/History/5938bae1"
+    d.mkdir(parents=True)
+    for i in ids:
+        (d / i).write_text(body)
+    (d / "entries.json").write_text(json.dumps({
+        "version": 1, "resource": original.as_uri(),
+        "entries": [{"id": i, "timestamp": n} for n, i in enumerate(ids)]}))
+    return d
+
+
+def test_editor_history_label(tmp_path: Path):
+    d = _editor_history(tmp_path, sv.HOME / "proj/.env", ["1pIH"], "x\n")
+    assert sv.display_path(str(d / "1pIH")) == "VS Code history of ~/proj/.env (1pIH)"
+    f = finding(str(d / "1pIH"), FAKE_STRIPE)
+    assert f.suggested == "remove", "a snapshot is a whole old copy, so it goes"
+
+
+def test_editor_history_remove_prunes_index_and_undo_restores(tmp_path: Path):
+    sandbox(tmp_path)
+    d = _editor_history(tmp_path, tmp_path / "proj/.env", ["1pIH", "33dR"],
+                        f"STRIPE_KEY={FAKE_STRIPE}\n")
+    (d / "33dR").write_text("NOTHING=here\n")
+    before = (d / "entries.json").read_bytes()
+    out = act("remove", finding(str(d / "1pIH"), FAKE_STRIPE))
+    assert out["results"][0]["ok"], out
+    assert not (d / "1pIH").exists() and (d / "33dR").exists()
+    ids = [e["id"] for e in json.loads((d / "entries.json").read_text())["entries"]]
+    assert ids == ["33dR"], "the index no longer points at the removed snapshot"
+    assert sv.undo()["ok"]
+    assert (d / "1pIH").read_text().startswith("STRIPE_KEY=")
+    assert (d / "entries.json").read_bytes() == before, "undo restores the index byte for byte"
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = []
