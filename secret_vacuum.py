@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import functools
 import hashlib
 import hmac
@@ -57,7 +58,11 @@ QUICK_ROOTS = [
     ".m2/settings.xml", ".gradle/gradle.properties", ".cargo/credentials.toml",
     ".git-credentials", ".config/git", ".config/gh", ".pgpass", ".my.cnf",
     # editors and agents: 2026 stealers target these directly
-    ".claude.json", ".claude", ".cursor", ".continue", ".codeium", ".aider.conf.yml",
+    # agent config, not transcripts: ~/.claude/projects alone is gigabytes, and the
+    # full scan covers it
+    ".claude.json", ".claude/settings.json", ".claude/settings.local.json",
+    ".claude/.credentials.json", ".claude/history.jsonl", ".claude/skills",
+    ".claude/agents", ".claude/commands", ".cursor/mcp.json", ".continue", ".codeium", ".aider.conf.yml",
     ".config/configstore",
     # every shell startup file, because an exported token lives in whichever one
     # set it and the live environment has no file to remove
@@ -88,9 +93,38 @@ def quick_roots() -> list[str]:
     return [str(home / r) for r in QUICK_ROOTS if (home / r).exists()]
 
 
-def default_roots() -> list[str]:
-    """Everything you own. The deny-list, not an allow-list, decides what is out."""
-    return [str(Path.home())]
+# Folders split one level deeper, so the pool runs eight gitleaks at once instead
+# of one over the whole home directory.
+# Patterns, matched with fnmatch on the path relative to home. "Documents/*" splits
+# whatever code folder a person keeps there without naming anyone's.
+SPLIT = ("Library", "Library/Application Support", "Documents", "Documents/*",
+         "AppData", "AppData/Roaming", "AppData/Local", ".claude", ".claude/projects")
+
+
+def default_roots(failures: list[str] | None = None) -> list[str]:
+    """Everything you own. The deny-list, not an allow-list, decides what is out.
+    Symlinked folders are skipped, as gitleaks skips them inside a parent root."""
+    home, out = Path.home(), []
+
+    def walk(d: Path) -> None:
+        try:
+            children = sorted(d.iterdir())
+        except OSError as e:
+            if failures is not None:
+                failures.append(f"{display_path(str(d))}: could not list ({e.strerror or e})")
+            return
+        for c in children:
+            if c.is_symlink() or is_skipped(str(c) + ("/" if c.is_dir() else "")):
+                continue
+            rel = c.relative_to(home).as_posix()
+            if c.is_dir() and any(rel.count("/") == p.count("/") and fnmatch.fnmatchcase(rel, p)
+                                  for p in SPLIT):
+                walk(c)
+            else:
+                out.append(str(c))
+
+    walk(home)
+    return out
 
 
 def norm_path(path: str) -> str:
@@ -361,6 +395,9 @@ class Finding:
     tracked: bool = False
     suppressed_by: str = ""
     suppressed_why: str = ""
+    # A copy in a usually-filtered place (a transcript, a log) that joined a real
+    # finding's row. Still cleaned with it; not what decides its bundle.
+    rejoined: bool = False
 
     @property
     def digest(self) -> str:
@@ -380,6 +417,8 @@ class Finding:
         only the default for files that are nothing but credential."""
         if not self.editable:
             return "ignore"
+        if EDITOR_HISTORY.match(self.path):
+            return "remove"  # a snapshot is a whole old copy of the file
         return "remove" if self.removable and CREDENTIAL_FILES.match(base_name(self.path)) else "redact"
 
     @property
@@ -387,9 +426,16 @@ class Finding:
         return base_name(self.path) not in REDACT_ONLY and self.editable
 
     @property
+    def lock(self) -> str:
+        """Why no edit is possible here, or "" when one is."""
+        if self.detector == "history":
+            return "in git history: rotate it, history is not rewritten"
+        return lock_reason(self.path)
+
+    @property
     def editable(self) -> bool:
         """False where any edit is worse than the leak it removes."""
-        return not lock_reason(self.path)
+        return not self.lock
 
     @property
     def state(self) -> tuple[str, str]:
@@ -459,6 +505,18 @@ class Group:
             return "ignore"
         return "remove" if all(m.suggested == "remove" for m in self._editable) else "redact"
 
+    def _bundle(self) -> dict:
+        # Where the secret lives, not where it was echoed: rejoined transcript and
+        # log copies are cleaned with the row but do not split it off its file.
+        units = {unit_of(m.path) for m in self.members if not m.rejoined} or \
+            {unit_of(m.path) for m in self.members}
+        if len(units) != 1:
+            return {"bundle": "", "bundle_display": "", "editor_history": False}
+        unit = units.pop()
+        lead = next(m for m in self.members if unit_of(m.path) == unit)
+        return {"bundle": _home_rel(unit), "bundle_display": unit_label(lead.path),
+                "editor_history": bool(EDITOR_HISTORY.match(lead.path))}
+
     def public(self) -> dict:
         return {
             "key": self.key,
@@ -475,9 +533,13 @@ class Group:
             "paths": [f"{display_path(m.path)}:{m.start_line}" for m in self.members],
             "tracked": self.tracked,
             "tracked_copies": sum(m.tracked for m in self.members),
+            # Set when every copy lives in one file or one editor history folder:
+            # the UI shows all such values as one row, cleaned in one action.
+            **self._bundle(),
             "removable": self.removable,
             "editable": self.editable,
-            "locked": next((r for m in self.members if (r := lock_reason(m.path))), ""),
+            "locked": next((r for m in self.members if (r := m.lock)), ""),
+            "in_history": sum(m.detector == "history" for m in self.members),
             "suggested": self.suggested,
             "detector": "schema" if any(m.detector == "schema" for m in self.members) else "pattern",
             "state": self.lead.state[0],
@@ -505,11 +567,58 @@ def mask(value: str) -> str:
     return DOT * len(v) if len(v) <= 12 else v[:4] + DOT * 6 + v[-4:]
 
 
-def display_path(path: str) -> str:
+# An editor's local history: every saved version of a file, kept as a whole copy
+# in User/History/<hash>/<id>, with entries.json naming the original file.
+EDITOR_HISTORY = re.compile(
+    r"(?i)^(?P<dir>.*[\\/](?P<app>Code - Insiders|Code|Cursor|Windsurf|VSCodium)"
+    r"[\\/]User[\\/]History[\\/][^\\/]+)[\\/](?P<id>[^\\/]+)$")
+
+
+@functools.lru_cache(maxsize=None)
+def history_source(entry_dir: str) -> str:
+    """The file a local-history folder holds versions of, or "" if unreadable."""
+    try:
+        res = json.loads(Path(entry_dir, "entries.json").read_text()).get("resource", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if not res.startswith("file:"):
+        return res
+    # file:///C:/x parses to "/C:/x": drop the slash before a drive letter.
+    return os.path.normpath(re.sub(r"^/([A-Za-z]:)", r"\1", unquote(urlparse(res).path)))
+
+
+def _home_rel(path: str) -> str:
     try:
         return "~/" + str(Path(path).relative_to(HOME))
     except ValueError:
         return path
+
+
+def _history_label(m: re.Match) -> str:
+    src = history_source(m["dir"])
+    if not src:
+        return ""
+    return f"{'VS Code' if m['app'].lower() == 'code' else m['app']} history of {_home_rel(src)}"
+
+
+def display_path(path: str) -> str:
+    """Home-relative, and an editor history snapshot by the file it is a copy of:
+    History/5938bae1/1pIH tells nobody that it is last month's .env."""
+    m = EDITOR_HISTORY.match(str(path))
+    if m and m["id"] != "entries.json" and (label := _history_label(m)):
+        return f"{label} ({m['id']})"
+    return _home_rel(path)
+
+
+def unit_of(path: str) -> str:
+    """What a person cleans as one thing: a file, or a whole editor history folder."""
+    m = EDITOR_HISTORY.match(str(path))
+    return m["dir"] if m else str(path)
+
+
+def unit_label(path: str) -> str:
+    m = EDITOR_HISTORY.match(str(path))
+    return (_history_label(m) if m else "") or display_path(path)
 
 
 # --------------------------------------------------------------------------- scan
@@ -559,12 +668,133 @@ def gitleaks_version() -> str:
 REPORT_KEYS = ("Fingerprint", "File", "RuleID", "Description", "StartLine", "EndLine", "Secret")
 
 
-def scan_root(root: Path) -> list[dict]:
-    """Report goes to stdout, so no file holding secrets is ever created."""
+# gitleaks skips files over --max-target-megabytes and says so only at warn level.
+TOO_LARGE = re.compile(r"skipping file: too large.*?\bpath=(.+)$")
+CHUNK, MAX_LARGE = 8 << 20, 512 << 20
+
+
+def _report(out: str | bytes, what: object) -> list[dict]:
+    """Parse a gitleaks JSON report. Unreadable output or a missing field is a
+    scan failure, never an empty result."""
+    if not out.strip():
+        return []  # completed, found nothing
+    try:
+        hits = json.loads(out)
+        missing = {k for h in hits for k in REPORT_KEYS if k not in h}
+    except (ValueError, TypeError, AttributeError) as e:
+        raise RuntimeError(f"gitleaks returned unreadable output for {what}: {e}") from None
+    if missing:
+        # A schema change in some future gitleaks reads as a scan failure like
+        # any other rather than as a KeyError half way through.
+        raise RuntimeError(f"gitleaks report for {what} is missing " + ", ".join(sorted(missing)))
+    return hits
+
+
+def large_note(path: Path) -> str:
+    """Why a file over the size limit will not be chunk-scanned, or "" if it will.
+    A binary (a NUL in its first 8 KB: executables, app bundles, update caches)
+    holds no text to scan and is counted apart; a text file too big even for
+    chunks is named as not scanned, never counted as clean."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
+    except FileNotFoundError:
+        return "gone"  # deleted since gitleaks listed it: nothing left to scan
+    except OSError as e:
+        return f"{display_path(str(path))}: could not read ({e.strerror or e})"
+    if b"\0" in head:
+        return "binary"
+    if size > MAX_LARGE:
+        return f"{display_path(str(path))}: {size >> 20} MB, over the {MAX_LARGE >> 20} MB limit, not scanned"
+    return ""
+
+
+def _chunks(path: Path):
+    """Line-aligned slices of a file, each with the number of lines before it."""
+    offset = 0
+    with open(path, "rb") as fh:
+        while chunk := fh.read(CHUNK):
+            chunk += fh.readline()  # end on a line boundary
+            yield chunk, offset
+            offset += chunk.count(b"\n")
+
+
+def _scan_chunk(path: Path, chunk: bytes, offset: int, skip: set[str]) -> list[dict]:
+    r = subprocess.run([_binary("gitleaks"), "stdin", "--report-format", "json",
+                        "--report-path", "-", "--no-banner", "--log-level", "error",
+                        "--exit-code", "0", "--config", str(CONFIG_FILE)],
+                       input=chunk, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"gitleaks stdin failed on {path}: "
+                           f"{r.stderr.decode(errors='replace').strip()[:400]}")
+    out = []
+    for h in _report(r.stdout, path):
+        h["File"] = str(path)
+        h["StartLine"] += offset
+        h["EndLine"] += offset
+        h["Fingerprint"] = f"{path}:{h['RuleID']}:{h['StartLine']}"
+        if h["Fingerprint"] not in skip:
+            out.append(h)
+    return out
+
+
+def scan_large(path: Path) -> tuple[list[dict], str]:
+    """gitleaks skips a file over --max-target-megabytes. Feed it through
+    `gitleaks stdin` in line-aligned chunks and put the path and line numbers
+    back. scan() runs the chunks in parallel; this is the one-file form."""
+    note = large_note(path)
+    if note:
+        return [], "" if note in ("binary", "gone") else note
+    skip = ignored_fingerprints()
+    return [h for chunk, offset in _chunks(path) for h in _scan_chunk(path, chunk, offset, skip)], ""
+
+
+def scan_large_files(pool: ThreadPoolExecutor, paths: list[Path], failures: list[str],
+                     stats: dict) -> list[dict]:
+    """Every chunk of every oversized text file goes to the shared pool, so one
+    300 MB transcript is not a single thread's job. At most 16 chunks are held
+    in memory at once."""
+    skip, hits, pending = ignored_fingerprints(), [], {}
+
+    def drain(limit: int) -> None:
+        while len(pending) > limit:
+            done = next(as_completed(pending))
+            path = pending.pop(done)
+            try:
+                hits.extend(done.result())
+            except (RuntimeError, OSError) as e:
+                failures.append(f"{display_path(str(path))}: {e}")
+
+    for path in paths:
+        note = large_note(path)
+        if note == "binary":
+            stats["large_binary"] += 1
+            continue
+        if note == "gone":
+            continue
+        if note:
+            failures.append(note)
+            continue
+        stats["large_files"] += 1
+        try:
+            for chunk, offset in _chunks(path):
+                pending[pool.submit(_scan_chunk, path, chunk, offset, skip)] = path
+                drain(16)
+        except OSError as e:
+            failures.append(f"{display_path(str(path))}: could not read ({e.strerror or e})")
+    drain(0)
+    return hits
+
+
+def scan_root(root: Path) -> tuple[list[dict], list[Path]]:
+    """Report goes to stdout, so no file holding secrets is ever created.
+    Returns the hits and the files gitleaks skipped for size, which scan()
+    then reads in chunks."""
     cmd = [
         _binary("gitleaks"), "dir", str(root),
         "--report-format", "json", "--report-path", "-",
-        "--no-banner", "--log-level", "error", "--exit-code", "0",
+        "--no-banner", "--log-level", "warn", "--no-color", "--exit-code", "0",
         "--max-target-megabytes", "10",
         # Explicit config, so a scanned repo's own .gitleaks.toml cannot
         # allowlist away its leaks behind our back.
@@ -587,20 +817,20 @@ def scan_root(root: Path) -> list[dict]:
     # job is finding things.
     if r.returncode != 0:
         raise RuntimeError(f"gitleaks failed on {root}: {(r.stderr or out).strip()[:400]}")
-    if not out:
-        return []  # completed, found nothing
-    try:
-        hits = json.loads(out)
-        missing = {k for h in hits for k in REPORT_KEYS if k not in h}
-    except (ValueError, TypeError, AttributeError) as e:
-        raise RuntimeError(f"gitleaks returned unreadable output for {root}: {e}") from None
-    if missing:
-        # Checked here, where the report is parsed, so a schema change in some future
-        # gitleaks reads as a scan failure like any other rather than as a KeyError
-        # tracebacking out of the CLI or dropping a request half way through.
-        raise RuntimeError(f"gitleaks report for {root} is missing "
-                           + ", ".join(sorted(missing)))
-    return hits
+    large = [p for line in r.stderr.splitlines()
+             if (m := TOO_LARGE.search(line)) and not is_skipped(p := _log_path(m.group(1)))]
+    return _report(out, root), [Path(p) for p in large]
+
+
+def _log_path(raw: str) -> str:
+    """gitleaks logs a path bare, or JSON-quoted when it holds a space."""
+    raw = raw.strip()
+    if raw.startswith('"'):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw.strip('"')
+    return raw
 
 
 def root_ignore_warnings(roots: list[Path]) -> list[str]:
@@ -618,12 +848,51 @@ def root_ignore_warnings(roots: list[Path]) -> list[str]:
     return out
 
 
+def repos_under(roots: list[Path]) -> list[Path]:
+    """One path per repository. Worktrees share history, so dedupe on the
+    common git dir; do not descend into a repository once found."""
+    seen: dict[str, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+            if ".git" in dirnames or ".git" in filenames:
+                r = subprocess.run([_binary("git"), "-C", dirpath, "rev-parse",
+                                    "--path-format=absolute", "--git-common-dir"],
+                                   capture_output=True, text=True)
+                if r.returncode == 0:
+                    seen.setdefault(os.path.normpath(r.stdout.strip()), Path(dirpath))
+                dirnames[:] = []
+                continue
+            dirnames[:] = sorted(d for d in dirnames if not is_skipped(f"{dirpath}/{d}/"))
+    return sorted(seen.values())
+
+
+def scan_history(repo: Path) -> list[dict]:
+    """Every commit on every ref. The file becomes repo@commit:path, which is
+    where the value is and why it cannot be edited, only rotated."""
+    r = subprocess.run([
+        _binary("gitleaks"), "git", str(repo), "--log-opts=--all",
+        "--report-format", "json", "--report-path", "-", "--no-banner",
+        "--log-level", "error", "--exit-code", "0", "--config", str(CONFIG_FILE),
+        "--gitleaks-ignore-path", str(IGNORE_FILE) if IGNORE_FILE.exists() else os.devnull,
+    ], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"gitleaks git failed: {(r.stderr or r.stdout).strip()[:400]}")
+    hits = _report(r.stdout, repo)
+    for h in hits:
+        h["File"] = f"{repo}@{str(h.get('Commit', ''))[:8]}:{h['File']}"
+    return hits
+
+
 def scan(roots: list[str], progress: bool = False,
          failures: list[str] | None = None,
          suppressed: list[Finding] | None = None,
-         warnings: list[str] | None = None) -> list[Finding]:
+         warnings: list[str] | None = None,
+         stats: dict | None = None, history: bool = False) -> list[Finding]:
     """A first run over a developer's whole code directory takes minutes, so say
-    what is happening rather than looking hung."""
+    what is happening rather than looking hung. `stats` receives counts that are
+    not findings: large files scanned in chunks, copies rejoined."""
     wanted = [Path(r).expanduser() for r in roots]
     paths = [p for p in wanted if p.exists()]
     if wanted and not paths:
@@ -636,38 +905,59 @@ def scan(roots: list[str], progress: bool = False,
     failures = [] if failures is None else failures
     suppressed = [] if suppressed is None else suppressed
     warnings = [] if warnings is None else warnings
+    stats = {} if stats is None else stats
     del failures[:], suppressed[:], warnings[:]
+    stats.clear()
+    stats.update(large_files=0, large_binary=0, rejoined=0)
     warnings += root_ignore_warnings(paths)
     raw: list[dict] = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    dead = 0
+    large: list[Path] = []
+    history_hits: list[dict] = []
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
         futures = {pool.submit(scan_root, p): p for p in paths}
+        # Git history rides the same pool: a pushed-then-deleted key is invisible
+        # in the working tree and still in every clone.
+        repos = {pool.submit(scan_history, r): r for r in (repos_under(paths) if history else [])}
         for done, future in enumerate(as_completed(futures), start=1):
             root = display_path(str(futures[future]))
             try:
-                hits = future.result()
+                hits, big = future.result()
             except (RuntimeError, OSError) as e:
                 # One unreadable root must not throw away what the others found,
                 # but it must not pass unnoticed either.
                 failures.append(f"{root}: {e}")
+                dead += 1
                 if progress:
                     print(f"  [{done}/{len(paths)}] {root} FAILED", flush=True)
                 continue
             raw += hits
+            large += big
             if progress:
                 print(f"  [{done}/{len(paths)}] {root} "
                       f"({len(hits)} hit{'' if len(hits) == 1 else 's'})", flush=True)
+        if large and progress:
+            print(f"  {len(large)} file(s) over 10 MB: scanning the text ones in parts...", flush=True)
+        raw += scan_large_files(pool, large, failures, stats)
+        for future in as_completed(repos):
+            try:
+                history_hits += future.result()
+            except (RuntimeError, OSError) as e:
+                failures.append(f"{display_path(str(repos[future]))} history: {e}")
     if failures:
-        if len(failures) == len(paths):
+        if dead == len(paths):
             # Nothing was scanned at all. Returning an empty list here would read as
             # a clean machine, which is the one thing this tool must never do.
             raise RuntimeError("; ".join(failures))
         if progress:
-            print(f"  {len(failures)} root(s) could not be scanned:", flush=True)
+            print(f"  {len(failures)} root(s) or file(s) could not be scanned:", flush=True)
             for f in failures:
                 print(f"    {f[:200]}", flush=True)
 
     found: dict[str, Finding] = {}
-    for h in raw:
+    for h in history_hits:
+        h["_history"] = True
+    for h in raw + history_hits:
         path = norm_path(h.get("SymlinkFile") or h["File"])
         f = Finding(
             fingerprint=h["Fingerprint"],
@@ -679,6 +969,7 @@ def scan(roots: list[str], progress: bool = False,
             entropy=h.get("Entropy", 0.0),
             secret=clean_secret(h["Secret"]),
             match=h.get("Match", ""),
+            detector="history" if h.get("_history") else "pattern",
         )
         found.setdefault(f.fingerprint, f)
 
@@ -697,13 +988,23 @@ def scan(roots: list[str], progress: bool = False,
 
     found = {k: f for k, f in found.items() if f"sv:{f.sha8}" not in skip}
     kept, dropped = partition(list(found.values()))
+    # A copy of a real credential is still a copy, wherever a filter would have
+    # hidden it. Left out, cleaning the credential leaves its transcript copies.
+    real = {f.digest for f in kept}
+    rejoined = [f for f in dropped if f.digest in real]
+    for f in rejoined:
+        f.suppressed_by = f.suppressed_why = ""
+        f.rejoined = True
+    kept += rejoined
+    dropped = [f for f in dropped if f.digest not in real]
+    stats["rejoined"] = len(rejoined)
     suppressed.extend(dropped)
     if progress and dropped:
         by_rule = Counter(f.suppressed_by for f in dropped)
         print(f"  {len(dropped)} finding(s) suppressed: "
               + ", ".join(f"{n} {k}" for k, n in by_rule.most_common()), flush=True)
     for f in kept:
-        f.tracked = git_tracked(f.path)
+        f.tracked = f.detector != "history" and git_tracked(f.path)
     return sorted(kept, key=lambda f: (not f.tracked, f.path, f.start_line))
 
 
@@ -1403,7 +1704,29 @@ def _remove_one(batch: Path, f: Finding, moved: set[str], entries: list[dict]) -
         return {"fingerprint": f.fingerprint, "ok": False, "detail": f"could not move: {e.strerror or e}"}
     moved.add(f.path)
     entries.append({"path": f.path, "action": "remove", "rule": f.rule, "sha8": f.sha8})
-    return {"fingerprint": f.fingerprint, "ok": True, "detail": "moved to trash"}
+    detail = "moved to trash"
+    if (m := EDITOR_HISTORY.match(f.path)) and not _prune_history_index(batch, m, moved):
+        detail += "; editor history index not updated"
+    return {"fingerprint": f.fingerprint, "ok": True, "detail": detail}
+
+
+def _prune_history_index(batch: Path, m: re.Match, moved: set[str]) -> bool:
+    """Drop a removed snapshot from its entries.json, so the editor's index does
+    not point at a missing file. The index is stashed once per batch first, and
+    undo moves that copy back with the snapshot."""
+    idx = Path(m["dir"], "entries.json")
+    try:
+        if not idx.exists():
+            return True
+        if str(idx) not in moved:
+            _stash(batch, idx)
+            moved.add(str(idx))
+        doc = json.loads(idx.read_text())
+        doc["entries"] = [e for e in doc.get("entries", []) if e.get("id") != m["id"]]
+        idx.write_text(json.dumps(doc))
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def add_ignore(f: Finding) -> None:
@@ -1652,12 +1975,14 @@ class Handler(BaseHTTPRequestHandler):
             failures: list[str] = []
             dropped: list[Finding] = []
             warnings: list[str] = []
+            stats: dict = {}
             try:
                 found = scan(self.state["roots"], failures=failures, suppressed=dropped,
-                             warnings=warnings)
+                             warnings=warnings, stats=stats,
+                             history=self.state.get("history", False))
                 # Live results are kept by value, so a rescan does not forget them.
                 found = apply_live(found, dropped, self.state.get("live", {}))
-                published = _scan_state(found, failures, dropped, warnings)
+                published = _scan_state(found, failures, dropped, warnings, stats)
             except (RuntimeError, OSError) as e:
                 # scan raises when no root could be read at all, and grouping
                 # shells out to git. Answer with the reason rather than dropping
@@ -1710,13 +2035,14 @@ class Handler(BaseHTTPRequestHandler):
             "failures": list(scanned["failures"]),
             "warnings": list(scanned["warnings"]),
             "suppressed": scanned["suppressed"],
+            "stats": dict(scanned["stats"]),
             "results": list(self.state.get("results", {}).values()),
         }
 
 
 def _scan_state(findings: list[Finding], failures: list[str] | None,
                 suppressed: list[Finding] | None = None,
-                warnings: list[str] | None = None) -> dict:
+                warnings: list[str] | None = None, stats: dict | None = None) -> dict:
     """Everything a rescan replaces, in one object. Assigning groups, failures and
     the timestamp separately lets a reader pair one scan's findings with another
     scan's failure list, and a run whose roots could not be read would then show
@@ -1727,6 +2053,7 @@ def _scan_state(findings: list[Finding], failures: list[str] | None,
         "failures": list(failures or []),
         "warnings": list(warnings or []),
         "suppressed": suppression_summary(suppressed or []),
+        "stats": dict(stats or {}),
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -1735,9 +2062,11 @@ def serve(findings: list[Finding], roots: list[str], apply_mode: bool,
           open_browser: bool = True, failures: list[str] | None = None,
           suppressed: list[Finding] | None = None,
           warnings: list[str] | None = None,
-          live: dict[str, tuple[str, str]] | None = None) -> str:
+          live: dict[str, tuple[str, str]] | None = None,
+          stats: dict | None = None, history: bool = False) -> str:
     Handler.state = {
-        "scan": _scan_state(findings, failures, suppressed, warnings),
+        "scan": _scan_state(findings, failures, suppressed, warnings, stats),
+        "history": history,
         "live": live or {},
         # What happened to each row this session, kept here so a reload or an undo
         # shows the truth rather than whatever the page last remembered.
@@ -1847,10 +2176,20 @@ def _print_suppressed(suppressed: list[Finding] | None) -> None:
         print("  re-run with --no-filter to see them.")
 
 
+def tool_version() -> str:
+    """Short commit of this clone, so a status line says which build produced it."""
+    try:
+        r = subprocess.run([_binary("git"), "-C", str(Path(__file__).resolve().parent), "rev-parse",
+                            "--short", "HEAD"], capture_output=True, text=True)
+    except (OSError, RuntimeError):
+        return "unknown"
+    return r.stdout.strip() or "unknown"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="secret-vacuum", description=__doc__.splitlines()[0])
     ap.add_argument("command", nargs="?", default="ui",
-                    choices=("ui", "scan", "undo", "env"))
+                    choices=("ui", "scan", "status", "undo", "env"))
     ap.add_argument("--root", action="append", default=[], metavar="PATH",
                     help="scan this path instead of the defaults (repeatable)")
     ap.add_argument("--apply", action="store_true", help="allow changes; without it the UI is read only")
@@ -1865,6 +2204,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="with env: also list credential-shaped variables in running containers")
     ap.add_argument("--keychain", action="store_true",
                     help="with env: also inventory the OS keystore (names only, never values)")
+    ap.add_argument("--history", action="store_true",
+                    help="also scan the git history of every repository in scope (slow); "
+                         "a value found there can only be rotated")
     ap.add_argument("--no-filter", action="store_true",
                     help="report every finding, including the ones the suppressors would drop")
     a = ap.parse_args(argv)
@@ -1882,17 +2224,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.no_filter:
         SUPPRESSORS.clear()
-    roots = a.root or (quick_roots() if a.quick else default_roots())
+    unlisted: list[str] = []  # folders default_roots could not open; scan() clears failures
+    roots = a.root or (quick_roots() if a.quick else default_roots(unlisted))
     failures: list[str] = []
     dropped: list[Finding] = []
     warnings: list[str] = []
+    stats: dict = {}
     try:
-        if not (a.command == "scan" and a.json):
+        quiet = a.command == "status" or (a.command == "scan" and a.json)
+        if not quiet:
             scope = "quick" if a.quick else ("custom" if a.root else "home")
             print(f"secret-vacuum  |  gitleaks {gitleaks_version()}  |  "
                   f"{scope} scope, {len(roots)} root(s)...")
-        findings = scan(roots, progress=not (a.command == "scan" and a.json),
-                        failures=failures, suppressed=dropped, warnings=warnings)
+        findings = scan(roots, progress=not quiet,
+                        failures=failures, suppressed=dropped, warnings=warnings,
+                        stats=stats, history=a.history)
+        failures += unlisted
     except (RuntimeError, OSError) as e:
         # Every root failed, or the scanner is not installed at all. Say why,
         # rather than printing a traceback.
@@ -1904,18 +2251,33 @@ def main(argv: list[str] | None = None) -> int:
         live = {f.digest: f.live for f in findings if f.live[0]}
         findings = apply_live(findings, dropped, live)
 
+    if a.command == "status":
+        # One line that proves a machine clean and is safe to paste anywhere:
+        # counts only, never a value, a masked value or a path.
+        groups = group_findings(findings)
+        print(json.dumps({
+            "tool": "secret-vacuum", "version": tool_version(), "gitleaks": gitleaks_version(),
+            "scope": "quick" if a.quick else ("custom" if a.root else "home"),
+            "history": a.history,
+            "scanned_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "open": len(groups),
+            "rotate": sum(1 for g in groups if g.tracked or any(m.detector == "history" for m in g.members)),
+            "failures": len(failures), "suppressed": len(dropped), **stats,
+        }, separators=(",", ":")))
+        return 0 if not groups and not failures else 3
+
     if a.command == "scan":
         if a.json:
             print(json.dumps({"findings": [g.public() for g in group_findings(findings)],
                               "suppressed": suppression_summary(dropped),
-                              "failures": failures, "warnings": warnings}, indent=1))
+                              "failures": failures, "warnings": warnings, **stats}, indent=1))
         else:
             print_table(findings, failures, dropped, warnings)
         # 0 full scan, 1 some roots could not be read, 2 nothing could be (above).
         return 1 if failures else 0
 
     serve(findings, roots, a.apply, open_browser=not a.no_browser, failures=failures,
-          suppressed=dropped, warnings=warnings, live=live)
+          suppressed=dropped, warnings=warnings, live=live, stats=stats, history=a.history)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:

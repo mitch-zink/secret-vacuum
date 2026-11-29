@@ -326,7 +326,7 @@ def test_a_clean_scan_returns_nothing_whatever_gitleaks_prints(tmp_path: Path):
 
     sv.subprocess.run = silent_success
     try:
-        assert sv.scan_root(tmp_path) == [], "empty stdout with exit 0 is a clean scan"
+        assert sv.scan_root(tmp_path) == ([], []), "empty stdout with exit 0 is a clean scan"
     finally:
         sv.subprocess.run = real_run
 
@@ -603,8 +603,15 @@ def test_all_shell_startup_files_are_scanned(tmp_path: Path):
     for hist in (".zsh_history", ".bash_history", "ConsoleHost_history.txt"):
         assert not sv.Finding("f", str(Path.home() / hist), "r", "d", 1, 1, 0.0,
                               FAKE_STRIPE).removable, "history stays redact-only"
-    # and the default scope is the whole home directory, not an allow-list
-    assert sv.default_roots() == [str(Path.home())]
+    # and the default scope is the whole home directory, not an allow-list: every
+    # root sits under home, and every non-denied top-level entry is covered
+    roots = sv.default_roots()
+    home = Path.home()
+    assert roots and all(Path(r).is_relative_to(home) for r in roots)
+    for child in home.iterdir():
+        if child.is_symlink() or sv.is_skipped(str(child) + ("/" if child.is_dir() else "")):
+            continue
+        assert any(Path(r) == child or Path(r).is_relative_to(child) for r in roots), child
 
 
 # --------------------------------------------------------------- guarantee 3: server is locked down
@@ -1293,7 +1300,9 @@ def test_no_authors_home_directory_is_baked_into_the_tool(tmp_path: Path):
     # Every curated root is relative to whatever home the tool runs as.
     for r in sv.QUICK_ROOTS:
         assert not r.startswith(("/", "~", "\\")) and ":" not in r, f"{r} is not portable"
-    assert sv.default_roots() == [str(Path.home())]
+    for p in sv.SPLIT:
+        assert not p.startswith(("/", "~", "\\")) and "GitHub" not in p, f"{p} names someone's folder"
+    assert all(Path(r).is_relative_to(Path.home()) for r in sv.default_roots())
 
 
 # ----------------------------------------------------- suppression is visible
@@ -1765,6 +1774,259 @@ def test_typed_secrets_in_session_logs_are_kept():
 
 # --------------------------------------------------------------- runner
 
+
+
+# ------------------------------------------------------------------ rollout-ready (ENG-1539)
+
+FAKE_PAT = "ghp_" + "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0FeDcBa"  # gitleaks:allow
+
+
+def _big_file(path: Path, lines: int, tail: str) -> int:
+    """`lines` filler lines then `tail` on its own line; returns tail's line number."""
+    with open(path, "w") as fh:
+        fh.write(("x" * 100 + "\n") * lines)
+        fh.write(tail + "\n")
+    return lines + 1
+
+
+def test_large_file_is_scanned_in_chunks(tmp_path: Path):
+    """gitleaks skips a file over 10 MB without a word at --log-level error. The
+    chunked rescan must find a secret on the last line, at the right line."""
+    sandbox(tmp_path)
+    root = tmp_path / "root dir"  # gitleaks quotes a path with a space in its log
+    root.mkdir()
+    line = _big_file(root / "big.log", 110_000, f"token = {FAKE_PAT}")
+    stats: dict = {}
+    failures: list[str] = []
+    found = sv.scan([str(root)], failures=failures, stats=stats)
+    hit = [f for f in found if f.secret == FAKE_PAT]
+    assert hit, "a secret in an 11 MB file is found"
+    assert hit[0].start_line == line and hit[0].path == str(root / "big.log")
+    assert stats["large_files"] == 1 and not failures
+
+
+def test_large_file_secret_across_chunk_boundary(tmp_path: Path):
+    sandbox(tmp_path)
+    p = tmp_path / "f.txt"
+    with open(p, "w") as fh:
+        fh.write(("y" * 50 + "\n") * 30)
+        fh.write(f"token = {FAKE_PAT}\n")
+        fh.write(("y" * 50 + "\n") * 30)
+    real = sv.CHUNK
+    sv.CHUNK = 1500  # the token line straddles the first chunk's end
+    try:
+        hits, note = sv.scan_large(p)
+    finally:
+        sv.CHUNK = real
+    assert not note
+    assert [h["StartLine"] for h in hits if h["Secret"] == FAKE_PAT] == [31]
+
+
+def test_file_over_max_large_is_a_failure(tmp_path: Path):
+    sandbox(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "ok.env").write_text(f"aws_access_key_id = {FAKE_AWS_ID}\n")
+    _big_file(root / "huge.log", 110_000, f"token = {FAKE_PAT}")
+    real = sv.MAX_LARGE
+    sv.MAX_LARGE = 1 << 20
+    try:
+        failures: list[str] = []
+        found = sv.scan([str(root)], failures=failures)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = sv.main(["scan", "--json", "--root", str(root)])
+    finally:
+        sv.MAX_LARGE = real
+    assert any("huge.log" in f and "not scanned" in f for f in failures)
+    assert found, "the readable file's findings survive"
+    assert code == 1, "a file that could not be scanned is not a clean exit"
+
+
+def test_large_binary_is_counted_not_scanned(tmp_path: Path):
+    """An executable over the limit has no text to scan: counted apart, not a
+    failure, so a status line still reaches clean on a developer machine."""
+    sandbox(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    with open(root / "tool", "wb") as fh:
+        fh.write(b"\x7fELF\0" + b"\0" * (11 << 20))
+    stats: dict = {}
+    failures: list[str] = []
+    sv.scan([str(root)], failures=failures, stats=stats)
+    assert stats["large_binary"] == 1 and stats["large_files"] == 0 and not failures
+
+
+def test_too_large_regex_matches_real_gitleaks_output(tmp_path: Path):
+    _big_file(tmp_path / "big.log", 110_000, "nothing")
+    r = subprocess.run([sv._binary("gitleaks"), "dir", str(tmp_path), "--no-banner",
+                        "--log-level", "warn", "--no-color", "--exit-code", "0",
+                        "--max-target-megabytes", "10",
+                        "--report-format", "json", "--report-path", "-"],
+                       capture_output=True, text=True)
+    paths = [m.group(1).strip() for ln in r.stderr.splitlines() if (m := sv.TOO_LARGE.search(ln))]
+    assert [sv._log_path(p) for p in paths] == [str(tmp_path / "big.log")], r.stderr[-400:]
+
+
+def test_default_roots_split_and_deny(tmp_path: Path):
+    """Home is split so the pool has work for every worker; denied and symlinked
+    folders are not roots."""
+    home = tmp_path / "home"
+    for d in ("Library/Caches/x", "Library/Application Support/App", "Documents/GitHub/repo",
+              "Documents/notes", ".ssh", "real"):
+        (home / d).mkdir(parents=True)
+    (home / ".zshrc").write_text("x\n")
+    for d in ("Documents/GitHub/repo", "Documents/notes", "Library/Application Support/App"):
+        (home / d / "f.txt").write_text("x\n")
+    (home / "link").symlink_to(home / "real", target_is_directory=True)
+    real_home = sv.Path.home
+    sv.Path.home = staticmethod(lambda: home)
+    try:
+        roots = set(sv.default_roots())
+    finally:
+        sv.Path.home = real_home
+    want = {home / "Library/Application Support/App", home / "Documents/GitHub/repo",
+            home / "Documents/notes/f.txt", home / ".ssh", home / ".zshrc", home / "real"}
+    assert {str(w) for w in want} <= roots
+    assert str(home / "Library/Caches") not in roots and str(home / "Library") not in roots
+    assert str(home / "link") not in roots, "a symlinked folder is not followed"
+    assert not any("Caches" in r for r in roots)
+
+
+def test_quick_roots_skip_transcripts():
+    assert ".claude" not in sv.QUICK_ROOTS and ".cursor" not in sv.QUICK_ROOTS
+    assert not any(r.startswith((".claude/projects", ".claude/file-history")) for r in sv.QUICK_ROOTS)
+    assert ".claude/history.jsonl" in sv.QUICK_ROOTS, "pasted credentials live in prompt history"
+
+
+def test_suppressed_copy_rejoins_real_group(tmp_path: Path):
+    """The same value is a real finding in .env and a session-log hit in a
+    transcript. The transcript copy joins the group instead of being hidden."""
+    sandbox(tmp_path)
+    root = tmp_path / "root"
+    (root / ".claude/projects/p").mkdir(parents=True)
+    value = "Qm7Lx2Np9" + "Rt4Vw8Zk3Hs6"
+    (root / ".env").write_text(f"SERVICE_API_KEY={value}\n")
+    (root / ".claude/projects/p/a.jsonl").write_text(f'{{"text": "api_key = {value}"}}\n')
+    stats: dict = {}
+    found = sv.scan([str(root)], stats=stats)
+    groups = [g for g in sv.group_findings(found) if g.lead.secret == value]
+    assert len(groups) == 1 and len(groups[0].members) == 2, [f.path for f in found]
+    assert stats["rejoined"] == 1
+    assert groups[0].public()["bundle"] == sv._home_rel(str(root / ".env")), \
+        "an echoed transcript copy does not split a secret off its file's bundle"
+
+
+def _editor_history(root: Path, original: Path, ids: list[str], body: str) -> Path:
+    d = root / "Library/Application Support/Code/User/History/5938bae1"
+    d.mkdir(parents=True)
+    for i in ids:
+        (d / i).write_text(body)
+    (d / "entries.json").write_text(json.dumps({
+        "version": 1, "resource": original.as_uri(),
+        "entries": [{"id": i, "timestamp": n} for n, i in enumerate(ids)]}))
+    return d
+
+
+def test_editor_history_label(tmp_path: Path):
+    d = _editor_history(tmp_path, sv.HOME / "proj/.env", ["1pIH"], "x\n")
+    home_env = sv._home_rel(str(sv.HOME / "proj/.env"))
+    assert sv.display_path(str(d / "1pIH")) == f"VS Code history of {home_env} (1pIH)"
+    f = finding(str(d / "1pIH"), FAKE_STRIPE)
+    assert f.suggested == "remove", "a snapshot is a whole old copy, so it goes"
+
+
+def test_editor_history_remove_prunes_index_and_undo_restores(tmp_path: Path):
+    sandbox(tmp_path)
+    d = _editor_history(tmp_path, tmp_path / "proj/.env", ["1pIH", "33dR"],
+                        f"STRIPE_KEY={FAKE_STRIPE}\n")
+    (d / "33dR").write_text("NOTHING=here\n")
+    before = (d / "entries.json").read_bytes()
+    out = act("remove", finding(str(d / "1pIH"), FAKE_STRIPE))
+    assert out["results"][0]["ok"], out
+    assert not (d / "1pIH").exists() and (d / "33dR").exists()
+    ids = [e["id"] for e in json.loads((d / "entries.json").read_text())["entries"]]
+    assert ids == ["33dR"], "the index no longer points at the removed snapshot"
+    assert sv.undo()["ok"]
+    assert (d / "1pIH").read_text().startswith("STRIPE_KEY=")
+    assert (d / "entries.json").read_bytes() == before, "undo restores the index byte for byte"
+
+
+def test_bundle_field(tmp_path: Path):
+    """Two values only in file A share a bundle; a value in A and B has none."""
+    a, b = str(tmp_path / "a.env"), str(tmp_path / "b.env")
+    v1, v2 = "Vv1" + "Q8x2Lm9Np4Rt", "Vv2" + "Z3k7Hs6Wq1Yu"
+    groups = {g.lead.secret: g.public() for g in sv.group_findings([
+        finding(a, v1), finding(a, v2, line=2), finding(a, FAKE_STRIPE, line=3),
+        finding(b, FAKE_STRIPE)])}
+    assert groups[v1]["bundle"] == groups[v2]["bundle"] == sv._home_rel(a)
+    assert groups[v1]["bundle_display"] == sv.display_path(a)
+    assert groups[FAKE_STRIPE]["bundle"] == ""
+
+
+def test_editor_history_bundle_spans_versions(tmp_path: Path):
+    d = _editor_history(tmp_path, sv.HOME / "proj/.env", ["1pIH", "33dR"], "x\n")
+    g = sv.group_findings([finding(str(d / "1pIH"), FAKE_STRIPE),
+                           finding(str(d / "33dR"), FAKE_STRIPE)])[0].public()
+    home_env = sv._home_rel(str(sv.HOME / "proj/.env"))
+    assert g["bundle_display"] == f"VS Code history of {home_env}" and g["editor_history"]
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@x.com",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+def test_history_finds_deleted_secret_and_locks_it(tmp_path: Path):
+    sandbox(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "conf.py").write_text(f'TOKEN = "{FAKE_PAT}"\n')
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add")
+    (repo / "conf.py").write_text("TOKEN = None\n")
+    _git(repo, "commit", "-qam", "remove")
+    assert not sv.scan([str(repo)]), "the working tree is clean"
+    groups = sv.group_findings(sv.scan([str(repo)], history=True))
+    g = [g for g in groups if g.lead.secret == FAKE_PAT]
+    assert len(g) == 1, [x.lead.rule for x in groups]
+    pub = g[0].public()
+    assert pub["in_history"] == 1 and pub["editable"] is False and pub["suggested"] == "ignore"
+    assert "@" in pub["paths"][0] and "conf.py" in pub["paths"][0]
+
+
+def test_history_dedupes_worktrees(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "a").write_text("a\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "a")
+    _git(repo, "worktree", "add", "-q", str(tmp_path / "wt"), "-b", "wt")
+    assert sv.repos_under([tmp_path]) == [repo]
+
+
+def test_status_exit_codes_and_no_values(tmp_path: Path):
+    sandbox(tmp_path)
+    clean, dirty = tmp_path / "clean", tmp_path / "dirty"
+    clean.mkdir()
+    dirty.mkdir()
+    (clean / "a.txt").write_text("nothing\n")
+    (dirty / "creds.env").write_text(f"token = {FAKE_PAT}\n")
+
+    def run(root: Path) -> tuple[int, str]:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = sv.main(["status", "--root", str(root)])
+        return code, out.getvalue()
+
+    code, out = run(clean)
+    line = json.loads(out)
+    assert code == 0 and line["open"] == 0 and line["failures"] == 0
+    assert out.count("\n") == 1, "one line, nothing else"
+    code, out = run(dirty)
+    assert code == 3 and json.loads(out)["open"] == 1
+    for leak in (FAKE_PAT, FAKE_PAT[:4], "creds.env", str(dirty)):
+        assert leak not in out, f"status must not carry {leak!r}"
 
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
