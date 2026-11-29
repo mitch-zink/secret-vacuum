@@ -495,6 +495,13 @@ class Group:
             return "ignore"
         return "remove" if all(m.suggested == "remove" for m in self._editable) else "redact"
 
+    def _bundle(self) -> dict:
+        units = {unit_of(m.path) for m in self.members}
+        if len(units) != 1:
+            return {"bundle": "", "bundle_display": "", "editor_history": False}
+        return {"bundle": _home_rel(units.pop()), "bundle_display": unit_label(self.lead.path),
+                "editor_history": bool(EDITOR_HISTORY.match(self.lead.path))}
+
     def public(self) -> dict:
         return {
             "key": self.key,
@@ -511,6 +518,9 @@ class Group:
             "paths": [f"{display_path(m.path)}:{m.start_line}" for m in self.members],
             "tracked": self.tracked,
             "tracked_copies": sum(m.tracked for m in self.members),
+            # Set when every copy lives in one file or one editor history folder:
+            # the UI shows all such values as one row, cleaned in one action.
+            **self._bundle(),
             "removable": self.removable,
             "editable": self.editable,
             "locked": next((r for m in self.members if (r := lock_reason(m.path))), ""),
@@ -565,14 +575,31 @@ def _home_rel(path: str) -> str:
         return path
 
 
+def _history_label(m: re.Match) -> str:
+    src = history_source(m["dir"])
+    if not src:
+        return ""
+    return f"{'VS Code' if m['app'].lower() == 'code' else m['app']} history of {_home_rel(src)}"
+
+
 def display_path(path: str) -> str:
     """Home-relative, and an editor history snapshot by the file it is a copy of:
     History/5938bae1/1pIH tells nobody that it is last month's .env."""
     m = EDITOR_HISTORY.match(str(path))
-    if m and m["id"] != "entries.json" and (src := history_source(m["dir"])):
-        app = "VS Code" if m["app"].lower() == "code" else m["app"]
-        return f"{app} history of {_home_rel(src)} ({m['id']})"
+    if m and m["id"] != "entries.json" and (label := _history_label(m)):
+        return f"{label} ({m['id']})"
     return _home_rel(path)
+
+
+def unit_of(path: str) -> str:
+    """What a person cleans as one thing: a file, or a whole editor history folder."""
+    m = EDITOR_HISTORY.match(str(path))
+    return m["dir"] if m else str(path)
+
+
+def unit_label(path: str) -> str:
+    m = EDITOR_HISTORY.match(str(path))
+    return (_history_label(m) if m else "") or display_path(path)
 
 
 # --------------------------------------------------------------------------- scan

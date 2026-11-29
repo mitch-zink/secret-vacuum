@@ -60,6 +60,12 @@
   .tag.dead{background:var(--sunk);color:var(--faint)}
   .tag.rotate{background:var(--hazard-bg);color:var(--hazard)}
   .tag.schema{background:var(--safe-bg);color:var(--safe)}
+  .tag.hist{background:var(--sunk);color:var(--soft)}
+  tr.bundle td{background:var(--surface)}
+  tr.bundle .path{font-weight:600}
+  .members{font:11.5px var(--mono);color:var(--soft);margin:5px 0 2px;max-height:220px;overflow:auto;
+    display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:2px 12px}
+  .note.info{background:var(--sunk);color:var(--soft);border-color:var(--faint)}
   .note:empty{display:none}
   #note:not(:empty){font:12px var(--sans);color:var(--soft);margin:0 0 8px}
   select{font:12px var(--sans);padding:4px 6px;border:1px solid var(--rule);border-radius:3px;
@@ -129,7 +135,7 @@
   <table id="tbl" hidden>
     <thead><tr>
       <th style="width:28px"></th><th class="hide">Value</th><th>Where it is</th>
-      <th>Rule</th><th class="num">Copies</th><th>Flags</th><th>Action</th><th>Result</th>
+      <th class="hide">Rule</th><th class="num">Copies</th><th>Flags</th><th>Action</th><th>Result</th>
     </tr></thead>
     <tbody id="rows"></tbody>
   </table>
@@ -172,13 +178,15 @@ function visible() {
   return state.findings.filter(
     (f) =>
       (!only || f.tracked) &&
-      (!q || f.rule.includes(q) || f.paths.some((p) => p.toLowerCase().includes(q)))
+      (!q || f.rule.includes(q) || (f.bundle_display || "").toLowerCase().includes(q) ||
+        f.paths.some((p) => p.toLowerCase().includes(q)))
   );
 }
 
 // Bucket a location by the folder a person would recognise: two levels under
 // home, three under the OS app-storage dirs where the app name is the third.
 function area(p) {
+  if (/ history of /.test(p)) return p.split(" history of ")[0] + " history"; // an editor's local history
   const clean = p.replace(/:\d+$/, ""), home = /^~[\\/]/.test(clean);
   const parts = clean.replace(/^~[\\/]/, "").split(/[\\/]/).filter(Boolean).slice(0, -1);
   const head = parts.slice(0, /^(Library|AppData)$/.test(parts[0]) ? 3 : 2).join("/");
@@ -229,16 +237,18 @@ function render() {
   dashboard();
   const rows = visible();
   const n = state.findings.length;
+  const all = groupRows(state.findings);
+  const nb = all.filter((r) => r.members).length;
   $("count").textContent = n
-    ? `${n} distinct secret${n === 1 ? "" : "s"} across ${state.locations} location${state.locations === 1 ? "" : "s"}`
+    ? `${all.length} row${all.length === 1 ? "" : "s"} (${nb} file${nb === 1 ? "" : "s"}, ${all.length - nb} single secret${all.length - nb === 1 ? "" : "s"}) · ${n} secrets across ${state.locations} location${state.locations === 1 ? "" : "s"}`
     : "";
   $("mode").textContent = state.apply ? "apply mode" : "preview, read only";
   $("mode").className = "mode " + (state.apply ? "apply" : "preview");
 
   const committed = state.findings.filter((f) => f.tracked).length;
   const failed = (state.failures || []).length
-    ? `<div class="note"><b>${state.failures.length} root(s) could not be scanned.</b>
-       A root that failed is not a root that is clean.<div class="locs">${
+    ? `<div class="note"><b>${state.failures.length} root(s) or file(s) could not be scanned.</b>
+       A place that was not scanned is not a place that is clean.<div class="locs">${
          state.failures.map(esc).join("<br>")}</div></div>`
     : "";
   // gitleaks always honours a .gitleaksignore at the top of a scanned folder and
@@ -260,8 +270,13 @@ function render() {
            r.paths.map(esc).join("<br>")}`).join("<br><br>")}</div></details>
        Re-run with <code>--no-filter</code> to scan without them.</div>`
     : "";
+  // What this scan reached that a plain gitleaks run would not have.
+  const st = state.stats || {}, cov = [];
+  if (st.large_files) cov.push(`<b>${st.large_files} large file${st.large_files === 1 ? "" : "s"} scanned in parts.</b>`);
+  if (st.rejoined) cov.push(`${st.rejoined} cop${st.rejoined === 1 ? "y" : "ies"} of real secrets added back from places that are usually filtered (transcripts, logs).`);
+  const coverage = cov.length ? `<div class="note info">${cov.join(" ")}</div>` : "";
   const error = lastError ? `<div class="note error"><b>${esc(lastError)}</b></div>` : "";
-  $("banner").innerHTML = error + failed + warned + filtered + (committed
+  $("banner").innerHTML = error + failed + coverage + warned + filtered + (committed
     ? `<div class="note"><b>${committed} of these appear in a committed file.</b> Removing the file here does
        not unleak the value. It is in every clone and in the history. Rotate those credentials.
        They are still removable; you just need to know that removing is not enough.</div>`
@@ -273,19 +288,85 @@ function render() {
     ? "Nothing matches this filter."
     : lastError ? "" : "No plaintext secrets found in the scanned roots.";
 
-  $("rows").innerHTML = rows
-    .map((f) => {
+  for (const f of state.findings) if (handled(f.key)) picks.delete(f.key);
+  $("rows").innerHTML = groupRows(rows)
+    .map((row) => (row.members ? bundleRow(row) : singleRow(row.f)))
+    .join("");
+
+  $("foot").textContent =
+    `gitleaks ${state.gitleaks || "?"} · scanned ${state.scanned_at || "?"} · ` +
+    `roots: ${(state.roots || []).join("  ")} · ${(state.batches || []).length} trash batch(es)`;
+  syncApply();
+}
+
+// Values whose every copy is in one file (or one editor history folder) become one
+// row: 23 webhooks pasted into one prompt history are one thing to clean, not 23.
+function groupRows(fs) {
+  const by = new Map();
+  for (const f of fs) if (f.bundle) by.set(f.bundle, [...(by.get(f.bundle) || []), f]);
+  const out = [], seen = new Set();
+  for (const [key, members] of by) {
+    if (members.length < 2) continue;
+    out.push({ key, members });
+    for (const m of members) seen.add(m.key);
+  }
+  out.sort((a, b) => b.members.length - a.members.length);
+  return out.concat(fs.filter((f) => !seen.has(f.key)).map((f) => ({ f })));
+}
+
+const ACTS = ["remove", "redact", "ignore"];
+
+function options(fs, want) {
+  // Nothing editable about terraform state or an app's own database: a line
+  // replace corrupts them, and deleting is worse. A bundle offers what every
+  // member can take.
+  return ACTS.map((a) =>
+    `<option value="${a}"${a === want ? " selected" : ""}${fs.every((f) => allowed(f, a)) ? "" : " disabled"}>${a}</option>`
+  ).join("");
+}
+
+function bundleRow({ members }) {
+  const keys = members.map((m) => m.key), lead = members[0];
+  const done = keys.filter(handled).length, all = done === keys.length;
+  const tally = new Map();
+  for (const m of members) tally.set(choice[m.key] || m.suggested, (tally.get(choice[m.key] || m.suggested) || 0) + 1);
+  const want = [...tally].sort((a, b) => b[1] - a[1])[0][0];
+  const rules = new Map();
+  for (const m of members) rules.set(m.rule, (rules.get(m.rule) || 0) + 1);
+  const top = [...rules].sort((a, b) => b[1] - a[1]);
+  const copies = members.reduce((t, m) => t + m.copies, 0);
+  const fails = keys.map((k) => results[k]).filter((r) => r && !r.ok);
+  return `<tr class="bundle ${all ? "gone" : ""}">
+    <td><input type="checkbox" class="pick" data-keys="${keys.join(",")}"
+      ${keys.every((k) => picks.has(k) || handled(k)) && !all ? "checked" : ""} ${all ? "disabled" : ""}></td>
+    <td class="hide val">${members.length} secrets</td>
+    <td><div class="path">${esc(lead.bundle_display)}</div>
+        <div class="rule">${members.length} secrets in one ${lead.editor_history ? "editor history folder" : "file"}</div>
+        <details><summary class="more">show all ${members.length}</summary>
+          <div class="members">${members.map((m) =>
+            `<span>${esc(m.masked)}</span><span>${esc(m.rule)} · ${esc(m.display)}:${m.line}</span><span>${m.copies}&times;</span>`).join("")}</div>
+        </details></td>
+    <td class="rule hide">${esc(top[0][0])}${top.length > 1 ? ` +${top.length - 1}` : ""}</td>
+    <td class="num val">${copies}</td>
+    <td>${flags(members)}</td>
+    <td><select class="act" data-keys="${keys.join(",")}" ${all ? "disabled" : ""}>${options(members, want)}</select></td>
+    <td>${done ? `<span class="tag ${fails.length ? "fail" : "ok"}">${done}/${keys.length} done</span>` : ""}
+        ${fails.length ? `<span class="tag fail">${esc(fails[0].detail)}</span>` : ""}</td>
+  </tr>`;
+}
+
+function flags(fs) {
+  const any = (p) => fs.some(p);
+  return `${any((f) => f.tracked) ? '<span class="tag committed">committed</span>' : ""}
+    ${any((f) => f.editor_history) ? '<span class="tag hist">editor history</span>' : ""}
+    ${any((f) => f.live === "live") ? '<span class="tag live">live</span>'
+      : any((f) => f.state === "live-shape") ? '<span class="tag">valid shape</span>' : ""}`;
+}
+
+function singleRow(f) {
       const r = results[f.key];
-      if (handled(f.key)) picks.delete(f.key);
       const want = choice[f.key] || f.suggested;
-      const opts = ["remove", "redact", "ignore"]
-        .map((a) => {
-          // Nothing editable about terraform state or an app's own database:
-          // a line replace corrupts them, and deleting is worse.
-          const sel = a === want ? " selected" : "";
-          return `<option value="${a}"${sel}${allowed(f, a) ? "" : " disabled"}>${a}</option>`;
-        })
-        .join("");
+      const opts = options([f], want);
       return `<tr class="${r && r.ok ? "gone" : ""}">
         <td><input type="checkbox" class="pick" data-fp="${f.key}" ${picks.has(f.key) ? "checked" : ""}
           ${r && r.ok ? "disabled" : ""}></td>
@@ -296,7 +377,7 @@ function render() {
               : esc(f.description)}</div>
             ${f.copies > 1 ? `<details><summary class="more">all ${f.copies} locations</summary>
               <div class="locs">${f.paths.map(esc).join("<br>")}</div></details>` : ""}</td>
-        <td class="rule">${esc(f.rule)}</td>
+        <td class="rule hide">${esc(f.rule)}</td>
         <td class="num val">${f.copies}</td>
         <td>${f.tracked ? '<span class="tag committed">committed</span>' : ""}
             ${f.locked
@@ -304,6 +385,7 @@ function render() {
               : ""}
             ${f.editable !== false && !f.removable ? '<span class="tag">history</span>' : ""}
             ${f.detector === "schema" ? '<span class="tag schema">parsed</span>' : ""}
+            ${f.editor_history ? '<span class="tag hist">editor history</span>' : ""}
             ${f.live === "live" ? `<span class="tag live" title="${esc(f.live_detail)}">live</span>`
               : f.live === "revoked" ? `<span class="tag dead" title="${esc(f.live_detail)}">revoked</span>`
               : f.state === "expired" ? `<span class="tag dead" title="${esc(f.state_detail)}">expired</span>`
@@ -312,13 +394,6 @@ function render() {
         <td><select class="act" data-fp="${f.key}" ${r && r.ok ? "disabled" : ""}>${opts}</select></td>
         <td>${r ? `<span class="tag ${r.ok ? "ok" : "fail"}">${esc(r.detail)}</span>` : ""}</td>
       </tr>`;
-    })
-    .join("");
-
-  $("foot").textContent =
-    `gitleaks ${state.gitleaks || "?"} · scanned ${state.scanned_at || "?"} · ` +
-    `roots: ${(state.roots || []).join("  ")} · ${(state.batches || []).length} trash batch(es)`;
-  syncApply();
 }
 
 const picked = () => [...picks];
@@ -362,9 +437,11 @@ async function load(path, body) {
 }
 
 $("rows").addEventListener("change", (e) => {
-  const fp = e.target.dataset.fp;
-  if (e.target.matches(".pick")) e.target.checked ? picks.add(fp) : picks.delete(fp);
-  if (e.target.matches(".act")) choice[fp] = e.target.value;
+  const keys = (e.target.dataset.keys || e.target.dataset.fp || "").split(",").filter(Boolean);
+  for (const k of keys) {
+    if (e.target.matches(".pick") && !handled(k)) e.target.checked ? picks.add(k) : picks.delete(k);
+    if (e.target.matches(".act")) choice[k] = e.target.value;
+  }
   syncApply();
 });
 // A bar filters to itself; clicking the active one clears the filter.
@@ -414,6 +491,8 @@ $("apply").onclick = () => {
   }
   if (edits) lines.push(`${edits} value(s) replaced in place, the file stays.`);
   if (skips) lines.push(`${skips} ignored from now on, nothing on disk changes.`);
+  if (doomed.some((p) => / history of /.test(p)))
+    lines.push("", "Quit VS Code / Cursor first: an open editor can rewrite its history index.");
   lines.push("", "Undo restores everything from this batch.");
   if (!confirm(lines.join("\n"))) return;
   load("/api/apply", { actions: acts });

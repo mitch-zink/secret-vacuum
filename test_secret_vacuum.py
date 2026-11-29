@@ -1933,6 +1933,25 @@ def test_editor_history_remove_prunes_index_and_undo_restores(tmp_path: Path):
     assert (d / "1pIH").read_text().startswith("STRIPE_KEY=")
     assert (d / "entries.json").read_bytes() == before, "undo restores the index byte for byte"
 
+
+def test_bundle_field(tmp_path: Path):
+    """Two values only in file A share a bundle; a value in A and B has none."""
+    a, b = str(tmp_path / "a.env"), str(tmp_path / "b.env")
+    v1, v2 = "Vv1" + "Q8x2Lm9Np4Rt", "Vv2" + "Z3k7Hs6Wq1Yu"
+    groups = {g.lead.secret: g.public() for g in sv.group_findings([
+        finding(a, v1), finding(a, v2, line=2), finding(a, FAKE_STRIPE, line=3),
+        finding(b, FAKE_STRIPE)])}
+    assert groups[v1]["bundle"] == groups[v2]["bundle"] == sv._home_rel(a)
+    assert groups[v1]["bundle_display"] == sv.display_path(a)
+    assert groups[FAKE_STRIPE]["bundle"] == ""
+
+
+def test_editor_history_bundle_spans_versions(tmp_path: Path):
+    d = _editor_history(tmp_path, sv.HOME / "proj/.env", ["1pIH", "33dR"], "x\n")
+    g = sv.group_findings([finding(str(d / "1pIH"), FAKE_STRIPE),
+                           finding(str(d / "33dR"), FAKE_STRIPE)])[0].public()
+    assert g["bundle_display"] == "VS Code history of ~/proj/.env" and g["editor_history"]
+
 def main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = []
