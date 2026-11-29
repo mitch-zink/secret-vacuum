@@ -273,6 +273,7 @@ function render() {
   // What this scan reached that a plain gitleaks run would not have.
   const st = state.stats || {}, cov = [];
   if (st.large_files) cov.push(`<b>${st.large_files} large file${st.large_files === 1 ? "" : "s"} scanned in parts.</b>`);
+  if (st.large_binary) cov.push(`${st.large_binary} binary file${st.large_binary === 1 ? "" : "s"} over 10 MB skipped: no text to scan.`);
   if (st.rejoined) cov.push(`${st.rejoined} cop${st.rejoined === 1 ? "y" : "ies"} of real secrets added back from places that are usually filtered (transcripts, logs).`);
   const coverage = cov.length ? `<div class="note info">${cov.join(" ")}</div>` : "";
   const error = lastError ? `<div class="note error"><b>${esc(lastError)}</b></div>` : "";

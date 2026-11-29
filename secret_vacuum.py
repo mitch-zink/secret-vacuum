@@ -679,42 +679,103 @@ def _report(out: str | bytes, what: object) -> list[dict]:
     return hits
 
 
-def scan_large(path: Path) -> tuple[list[dict], str]:
-    """gitleaks skips a file over --max-target-megabytes. Feed it through
-    `gitleaks stdin` in line-aligned chunks and put the path and line numbers
-    back. A file too big even for that is named, never counted as clean."""
+def large_note(path: Path) -> str:
+    """Why a file over the size limit will not be chunk-scanned, or "" if it will.
+    A binary (a NUL in its first 8 KB: executables, app bundles, update caches)
+    holds no text to scan and is counted apart; a text file too big even for
+    chunks is named as not scanned, never counted as clean."""
     try:
         size = path.stat().st_size
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
     except OSError as e:
-        return [], f"{display_path(str(path))}: could not read ({e.strerror or e})"
+        return f"{display_path(str(path))}: could not read ({e.strerror or e})"
+    if b"\0" in head:
+        return "binary"
     if size > MAX_LARGE:
-        return [], f"{display_path(str(path))}: {size >> 20} MB, over the {MAX_LARGE >> 20} MB limit, not scanned"
-    skip, out, offset = ignored_fingerprints(), [], 0
+        return f"{display_path(str(path))}: {size >> 20} MB, over the {MAX_LARGE >> 20} MB limit, not scanned"
+    return ""
+
+
+def _chunks(path: Path):
+    """Line-aligned slices of a file, each with the number of lines before it."""
+    offset = 0
     with open(path, "rb") as fh:
         while chunk := fh.read(CHUNK):
             chunk += fh.readline()  # end on a line boundary
-            r = subprocess.run([_binary("gitleaks"), "stdin", "--report-format", "json",
-                                "--report-path", "-", "--no-banner", "--log-level", "error",
-                                "--exit-code", "0", "--config", str(CONFIG_FILE)],
-                               input=chunk, capture_output=True)
-            if r.returncode != 0:
-                raise RuntimeError(f"gitleaks stdin failed on {path}: "
-                                   f"{r.stderr.decode(errors='replace').strip()[:400]}")
-            for h in _report(r.stdout, path):
-                h["File"] = str(path)
-                h["StartLine"] += offset
-                h["EndLine"] += offset
-                h["Fingerprint"] = f"{path}:{h['RuleID']}:{h['StartLine']}"
-                if h["Fingerprint"] not in skip:
-                    out.append(h)
+            yield chunk, offset
             offset += chunk.count(b"\n")
-    return out, ""
 
 
-def scan_root(root: Path) -> tuple[list[dict], list[str], int]:
+def _scan_chunk(path: Path, chunk: bytes, offset: int, skip: set[str]) -> list[dict]:
+    r = subprocess.run([_binary("gitleaks"), "stdin", "--report-format", "json",
+                        "--report-path", "-", "--no-banner", "--log-level", "error",
+                        "--exit-code", "0", "--config", str(CONFIG_FILE)],
+                       input=chunk, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"gitleaks stdin failed on {path}: "
+                           f"{r.stderr.decode(errors='replace').strip()[:400]}")
+    out = []
+    for h in _report(r.stdout, path):
+        h["File"] = str(path)
+        h["StartLine"] += offset
+        h["EndLine"] += offset
+        h["Fingerprint"] = f"{path}:{h['RuleID']}:{h['StartLine']}"
+        if h["Fingerprint"] not in skip:
+            out.append(h)
+    return out
+
+
+def scan_large(path: Path) -> tuple[list[dict], str]:
+    """gitleaks skips a file over --max-target-megabytes. Feed it through
+    `gitleaks stdin` in line-aligned chunks and put the path and line numbers
+    back. scan() runs the chunks in parallel; this is the one-file form."""
+    note = large_note(path)
+    if note:
+        return [], note
+    skip = ignored_fingerprints()
+    return [h for chunk, offset in _chunks(path) for h in _scan_chunk(path, chunk, offset, skip)], ""
+
+
+def scan_large_files(pool: ThreadPoolExecutor, paths: list[Path], failures: list[str],
+                     stats: dict) -> list[dict]:
+    """Every chunk of every oversized text file goes to the shared pool, so one
+    300 MB transcript is not a single thread's job. At most 16 chunks are held
+    in memory at once."""
+    skip, hits, pending = ignored_fingerprints(), [], {}
+
+    def drain(limit: int) -> None:
+        while len(pending) > limit:
+            done = next(as_completed(pending))
+            path = pending.pop(done)
+            try:
+                hits.extend(done.result())
+            except (RuntimeError, OSError) as e:
+                failures.append(f"{display_path(str(path))}: {e}")
+
+    for path in paths:
+        note = large_note(path)
+        if note == "binary":
+            stats["large_binary"] += 1
+            continue
+        if note:
+            failures.append(note)
+            continue
+        stats["large_files"] += 1
+        try:
+            for chunk, offset in _chunks(path):
+                pending[pool.submit(_scan_chunk, path, chunk, offset, skip)] = path
+                drain(16)
+        except OSError as e:
+            failures.append(f"{display_path(str(path))}: could not read ({e.strerror or e})")
+    drain(0)
+    return hits
+
+
+def scan_root(root: Path) -> tuple[list[dict], list[Path]]:
     """Report goes to stdout, so no file holding secrets is ever created.
-    Returns the hits, notes on files that could not be scanned, and how many
-    oversized files were scanned in chunks."""
+    Returns the hits and the files gitleaks skipped for size, which scan()
+    then reads in chunks."""
     cmd = [
         _binary("gitleaks"), "dir", str(root),
         "--report-format", "json", "--report-path", "-",
@@ -741,17 +802,9 @@ def scan_root(root: Path) -> tuple[list[dict], list[str], int]:
     # job is finding things.
     if r.returncode != 0:
         raise RuntimeError(f"gitleaks failed on {root}: {(r.stderr or out).strip()[:400]}")
-    hits = _report(out, root)
-    notes, n = [], 0
-    for line in r.stderr.splitlines():
-        m = TOO_LARGE.search(line)
-        if not m or is_skipped(m.group(1).strip()):
-            continue
-        more, note = scan_large(Path(m.group(1).strip()))
-        hits += more
-        n += not note
-        notes += [note] if note else []
-    return hits, notes, n
+    large = [Path(m.group(1).strip()) for line in r.stderr.splitlines()
+             if (m := TOO_LARGE.search(line)) and not is_skipped(m.group(1).strip())]
+    return _report(out, root), large
 
 
 def root_ignore_warnings(roots: list[Path]) -> list[str]:
@@ -829,25 +882,21 @@ def scan(roots: list[str], progress: bool = False,
     stats = {} if stats is None else stats
     del failures[:], suppressed[:], warnings[:]
     stats.clear()
-    stats.update(large_files=0, rejoined=0)
+    stats.update(large_files=0, large_binary=0, rejoined=0)
     warnings += root_ignore_warnings(paths)
     raw: list[dict] = []
     dead = 0
+    large: list[Path] = []
     history_hits: list[dict] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = {pool.submit(scan_root, p): p for p in paths}
         # Git history rides the same pool: a pushed-then-deleted key is invisible
         # in the working tree and still in every clone.
         repos = {pool.submit(scan_history, r): r for r in (repos_under(paths) if history else [])}
-        for future in as_completed(repos):
-            try:
-                history_hits += future.result()
-            except (RuntimeError, OSError) as e:
-                failures.append(f"{display_path(str(repos[future]))} history: {e}")
         for done, future in enumerate(as_completed(futures), start=1):
             root = display_path(str(futures[future]))
             try:
-                hits, notes, large = future.result()
+                hits, big = future.result()
             except (RuntimeError, OSError) as e:
                 # One unreadable root must not throw away what the others found,
                 # but it must not pass unnoticed either.
@@ -857,11 +906,18 @@ def scan(roots: list[str], progress: bool = False,
                     print(f"  [{done}/{len(paths)}] {root} FAILED", flush=True)
                 continue
             raw += hits
-            failures += notes
-            stats["large_files"] += large
+            large += big
             if progress:
                 print(f"  [{done}/{len(paths)}] {root} "
                       f"({len(hits)} hit{'' if len(hits) == 1 else 's'})", flush=True)
+        if large and progress:
+            print(f"  {len(large)} file(s) over 10 MB: scanning the text ones in parts...", flush=True)
+        raw += scan_large_files(pool, large, failures, stats)
+        for future in as_completed(repos):
+            try:
+                history_hits += future.result()
+            except (RuntimeError, OSError) as e:
+                failures.append(f"{display_path(str(repos[future]))} history: {e}")
     if failures:
         if dead == len(paths):
             # Nothing was scanned at all. Returning an empty list here would read as

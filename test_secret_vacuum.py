@@ -326,7 +326,7 @@ def test_a_clean_scan_returns_nothing_whatever_gitleaks_prints(tmp_path: Path):
 
     sv.subprocess.run = silent_success
     try:
-        assert sv.scan_root(tmp_path) == ([], [], 0), "empty stdout with exit 0 is a clean scan"
+        assert sv.scan_root(tmp_path) == ([], []), "empty stdout with exit 0 is a clean scan"
     finally:
         sv.subprocess.run = real_run
 
@@ -1840,6 +1840,20 @@ def test_file_over_max_large_is_a_failure(tmp_path: Path):
     assert any("huge.log" in f and "not scanned" in f for f in failures)
     assert found, "the readable file's findings survive"
     assert code == 1, "a file that could not be scanned is not a clean exit"
+
+
+def test_large_binary_is_counted_not_scanned(tmp_path: Path):
+    """An executable over the limit has no text to scan: counted apart, not a
+    failure, so a status line still reaches clean on a developer machine."""
+    sandbox(tmp_path)
+    root = tmp_path / "root"
+    root.mkdir()
+    with open(root / "tool", "wb") as fh:
+        fh.write(b"\x7fELF\0" + b"\0" * (11 << 20))
+    stats: dict = {}
+    failures: list[str] = []
+    sv.scan([str(root)], failures=failures, stats=stats)
+    assert stats["large_binary"] == 1 and stats["large_files"] == 0 and not failures
 
 
 def test_too_large_regex_matches_real_gitleaks_output(tmp_path: Path):
