@@ -21,8 +21,8 @@ jobs:
           - { os: windows-latest, python: "3.13", asset: windows_x64.zip }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: { python-version: "${{ matrix.python }}" }
       - name: Install gitleaks (POSIX)
         if: runner.os != 'Windows'
@@ -44,7 +44,7 @@ jobs:
           "TEMP=$env:RUNNER_TEMP\svt"   | Out-File $env:GITHUB_ENV -Append
           "TMPDIR=$env:RUNNER_TEMP\svt" | Out-File $env:GITHUB_ENV -Append
       - run: gitleaks version
-      - run: pip install --quiet pytest
+      - run: pip install --quiet pytest==9.2.0
       - run: python -m pytest test_secret_vacuum.py -q
       # The no-framework entry point is documented, so it is tested too.
       - run: python test_secret_vacuum.py
@@ -52,10 +52,10 @@ jobs:
   sast:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with: { python-version: "3.13" }
-      - run: pip install --quiet bandit
+      - run: pip install --quiet bandit==1.9.4
       # B404/B603 are inherent: we shell out to gitleaks and git with argument
       # lists and never shell=True. Anything above low severity fails the build.
       - run: bandit -r secret_vacuum.py verify.py --severity-level medium
@@ -64,7 +64,7 @@ jobs:
     # Scans this repository only. It never points the scanner at the runner's filesystem.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: { fetch-depth: 0 }
       - name: Install gitleaks
         run: |
