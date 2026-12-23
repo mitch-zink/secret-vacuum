@@ -1,0 +1,11 @@
+# Description: Weekly dependency updates with a cooldown (new releases wait before a PR opens).
+# Author: Mitch Zink
+# Template: dr-squatch/data-eng-ci-cd dependabot/template.yml
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { actions: { patterns: ["*"] } }
+# no auto-merge in this plan (see D1 for the auto-merge policy follow-up)
