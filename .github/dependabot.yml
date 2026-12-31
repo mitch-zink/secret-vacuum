@@ -1,0 +1,14 @@
+# Made by cybersec/window/setup_repos.py. Change it there, not here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/"]
+    schedule: {interval: weekly, day: friday, time: "06:00", timezone: America/New_York}
+    open-pull-requests-limit: 0
+    cooldown: {default-days: 7}
+    allow:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
+    groups:
+      security: {applies-to: security-updates, patterns: ["*"]}
+      weekly: {applies-to: version-updates, patterns: ["*"]}
