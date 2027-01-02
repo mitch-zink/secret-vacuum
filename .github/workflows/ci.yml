@@ -21,8 +21,8 @@ jobs:
           - { os: windows-latest, python: "3.13", asset: windows_x64.zip }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with: { python-version: "${{ matrix.python }}" }
       - name: Install gitleaks (POSIX)
         if: runner.os != 'Windows'
@@ -52,8 +52,8 @@ jobs:
   sast:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with: { python-version: "3.13" }
       - run: pip install --quiet bandit
       # B404/B603 are inherent: we shell out to gitleaks and git with argument
@@ -64,7 +64,7 @@ jobs:
     # Scans this repository only. It never points the scanner at the runner's filesystem.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with: { fetch-depth: 0 }
       - name: Install gitleaks
         run: |
